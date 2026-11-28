@@ -176,7 +176,7 @@ and each needs only the open questions listed under it settled.
 
 **2. The role, optional** (the main stage; a schema change, so a minor
 release the apps take when they move their pin)
-- **Built for 0.17** (not yet released). The column `asset_type` is
+- **Released in 0.17.0** (2026-11-28). The column `asset_type` is
   `role` in each table that has it (`assets`, `asset_tags`,
   `asset_tag_counts`, `asset_indexes`) and the table `asset_types` is
   `roles`, renamed in place: no row is copied. An asset with no role has
