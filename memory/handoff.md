@@ -1,6 +1,6 @@
 # DataDungeon handoff
 
-*Updated 2026-11-27*
+*Updated 2026-11-28*
 
 **0.16.3, released (v0.16.3 at `3f7d9bf`, Thomas's "tag", 2026-10-21; notice post 10):** a security-focused Codex
 review of all of v0.16.2 (Thomas: "no holes that some one could exploit";
@@ -224,7 +224,7 @@ scope he called "about right" (2026-10-19). Built:
   signed URLs and the upload; the Worker's `_index/` lines; old type names in
   four design notes. 204 specs (10 new). The five live stores hold only
   types the old map knew (json mp3 png webp txt), so no extension changes.
-  **Stage 2 built for 0.17, committed in `57d4835` (2026-11-28), not released:** a role is
+  **Stage 2 released in v0.17.0 (`d934c72`, code `57d4835`, Thomas's "go ahead", 2026-11-28):** a role is
   optional. Thomas chose `''` for no role over NULL (no rebuild: the role
   is in `asset_tag_counts`' key), and no embedding for role-less assets,
   for now. `asset_type` is `role` in four tables and `asset_types` is
@@ -240,10 +240,11 @@ scope he called "about right" (2026-10-19). Built:
   Checked on `.backup` copies of the five live stores (all stamp 0): every
   table's rows the same, object keys the same, safety copies equal to the
   store before; Owl's registrations gain 0.15.7's empty `embed` (last
-  opened by 0.15.6). Held: the @overlore request
-  (`drafts/…@overlore--asset-type-in-your-own-sql…`), updated for renames.
-  To do at release: VERSION 0.17.0, regenerate DESIGN-schema.md (says
-  0.16.8 now).
+  opened by 0.15.6). The @overlore request went before the tag
+  (`44d9f05f`, 2026-11-28): replace `AssetTypes.before_standard?`'s SQL,
+  take 0.16.8 first, the game before its read-only dd-serve. Release
+  checks in release.md. The notice (`drafts/…#datadungeon--v0.17.0.md`)
+  is held for Thomas.
   Open: the role list, how measured details are kept, FBX, our formats' names.
 - **Export** (`@overlore` for Thomas, `67807ebe`, 2026-10-27; DESIGN-export.md,
   committed `da1d254`): the store as files, one per type, by id, nightly into git;
