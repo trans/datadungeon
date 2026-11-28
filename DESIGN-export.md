@@ -41,16 +41,17 @@ needs it, since SQLite is a file; Postgres would gain more.
 
 Everything a store records and can't make again:
 
-- **Types:** each registration (traits, labels, sets, facets, scales,
+- **Roles** (types before 0.17): each registration (traits, labels, sets, facets, scales,
   colors, weights, cycles, match fields, `embed`, key scheme) and its
   indexes (consumer, name, traits).
 - **Vocabulary:** tags and their values, with titles, descriptions,
   families and wordings.
 - **Wordings:** each named text (kind, `owner:name@version`, its words).
 - **Assets,** one record each:
-  - id, type, media, content type, and hash (its object's key follows), or
+  - id, role (or none), media, content type, and hash (its object's key follows), or
     the path of a file the store doesn't hold (`outside_store`);
-  - tags, in the type's trait order, then custom tags;
+  - tags, in the role's trait order, then custom tags (as stored, for an
+    asset with no role);
   - description, in full;
   - `made_at`, `created_at`, generator, `generated`, rating, `flagged`,
     `permanent`, `retired_at`;
@@ -86,10 +87,12 @@ the export runs are lost, which is fine: they're a hint.
 
 ## Shape
 
-- **Files:** `types`, `vocabulary`, `wordings`, `usage`, and `assets/<type>`,
-  one per type (Overlore: "if that splits better"; it does, and a type's changes
-  stay in its file). A manifest gives the format's version and the counts.
-- **By id within a type.** Overlore suggested type, key, hash. But a key
+- **Files:** `roles`, `vocabulary`, `wordings`, `usage`, and `assets/<role>`,
+  one per role (Overlore: "if that splits better"; it does, and a role's changes
+  stay in its file), with the assets that have no role in `assets/none`
+  (`DB::NO_ROLE`, which no role is named). A manifest gives the format's
+  version and the counts.
+- **By id within a role.** Overlore suggested type, key, hash. But a key
   changes when a tag does, so the record would move and the diff would show
   a removal and an addition. Ids never change, and new assets come last.
   The key is in the record to read, not to sort by; hashes repeat

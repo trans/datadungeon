@@ -575,10 +575,10 @@ describe DataDungeon::DB do
     Dir.mkdir_p(dir)
     db = open_db(dir)
 
-    expect_raises(ArgumentError, /character is not a registered asset type/) do
+    expect_raises(ArgumentError, /character is not a registered role/) do
       db.store("character", {"race" => "human"}, bytes: "a".to_slice, content_type: "image/webp")
     end
-    expect_raises(ArgumentError, /character is not a registered asset type/) do
+    expect_raises(ArgumentError, /character is not a registered role/) do
       db.store_asset("character", "image", "image/webp", "/tmp/elsewhere.webp", {"race" => "human"})
     end
     db.storage.not_nil!.list_keys.should be_empty

@@ -1,16 +1,18 @@
 # DataDungeon
 
-DataDungeon stores and serves typed assets. It records searchable tags and
+DataDungeon stores and serves assets, each in its format and, when it has
+one, its role. It records searchable tags and
 media-specific metadata, applies image storage policy (PNG or TIFF to WebP,
 and tiled TIFF masters), and resolves stored objects through a `Storage`
 adapter.
 
 ## Asset identity
 
-Every asset type is registered before anything of it is stored
-(`register_type`), naming the traits that identify it, most important first.
+An asset's role says what it's for (`drop`, `speech`); before 0.17 it was
+called its type. A role is registered before anything of it is stored
+(`register_role`), naming the traits that identify it, most important first.
 Traits are ordinary tags. DataDungeon derives the asset's `key` from them:
-the asset type, then the trait values in that order, joined by dots.
+the role, then the trait values in that order, joined by dots.
 
 ```
 plug.golden.pg.f.human.tan-skin.red-hair
@@ -20,27 +22,48 @@ The key is an index, not a name: it finds the assets whose traits are these,
 and any number can share it (takes of one voice line, say). Every store adds
 an asset; what a pool is (which traits an application asks with) is the
 application's call. The asset's id, and its bytes' SHA-256, are what name
-one asset durably, never the key. The leading `group_traits` form the type's
+one asset durably, never the key. The leading `group_traits` form the role's
 group: the wider set of candidates that exact checks and ranking work
 within. Because a trait's position says which trait it is, a lookup on
 leading traits is a prefix match (`plug.golden.pg.f.`), one index range
 scan, at any depth.
 
-A type's name says what the asset is, from DataDungeon's list
-(`DB::STANDARD_TYPES`, served by `GET /vocabulary`), so another app can
+A role's name says what the asset is for, from DataDungeon's list
+(`DB::STANDARD_ROLES`, served by `GET /vocabulary`), so another app can
 tell what it is: `drop` (a place, the set things stand in front of),
 `plug`, `placard`, `scrim`, `prop`, `texture`, `icon`, `pass`,
 `automaton`; `speech`,
 `dialogue`, `music`, `ambience`, `effect`, `recording`; `prose`,
 `script`, `transcript`, `log`; `document`, `data`; `set`, `figure`,
-`motion`; `sequence`, `font` (see `DESIGN-types.md`). An app tells its own
-kinds of one type apart with the shared tag `subtype`, its values the app's
-own words (`room`, `door-view`), and registers each type it uses with the
-traits its lookups need, `subtype` among them where it looks up by kind.
-Since 0.16, `register_type`, `rename_type` and storing take only these
-names, and anything else raises. A store an older DataDungeon left with
-other names still opens and reads, and `rename_type` moves its assets onto
-a listed type.
+`motion`; `sequence`, `font` (see `DESIGN-types.md` and
+`DESIGN-formats.md`). An app tells its own kinds of one role apart with the
+shared tag `subtype`, its values the app's own words (`room`, `door-view`),
+and registers each role it uses with the traits its lookups need, `subtype`
+among them where it looks up by kind. Since 0.16, `register_role`,
+`rename_role` and storing take only these names, and anything else raises.
+A store an older DataDungeon left with other names still opens and reads,
+and `rename_role` moves its assets onto a listed role.
+
+**A role is optional** (0.17). `store({"world" => "oz"}, bytes: …)`, or
+`store(nil, tags, …)`, stores an asset with none: it needs no registration,
+its tags are kept as given, and it has no key, so it's found by its id, its
+hash, its tags, its links, listings and search words. `DB::NO_ROLE`
+(`"none"`, which no role is named) asks for such assets wherever a role is
+taken: `list_assets`, `count_assets`, `tag_keys`, `tag_values`,
+`view_counts`, `prune`, `measure_images`, and `?role=none` over HTTP. Its
+`role` is nil (`null` in JSON). It isn't embedded for search, for now
+(DESIGN-formats), and has no best matches. Storing its bytes again with no
+role is an exact repeat or `AlreadyStored`, as with a role.
+
+**The names from before 0.17 still work**, until a later release removes
+them once every app has moved: `register_type`, `rename_type`,
+`asset_types`, `STANDARD_TYPES`, a record's `asset_type` (its role, `""`
+for none, and in JSON beside `role`), and `asset_type:` on `store`,
+`store_asset`, `search` and `search_facets`; over HTTP, `?type=` and `type`
+in an upload, a prune or a measure. The database's names changed with
+them: the column `asset_type` is `role` in `assets`, `asset_tags`,
+`asset_tag_counts` and `asset_indexes`, and the table `asset_types` is
+`roles`, so an app's own SQL that names them needs changing.
 
 Keys are canonical: every trait is present, in the registered order, with an
 empty segment for a trait the asset lacks (`plug.golden.pg..human`). Values are
@@ -61,7 +84,7 @@ turns commas inside a value into `-`, so a key's only commas separate set
 members, and prefixes still stop at dots. Set traits can't be labelled.
 
 ```crystal
-db.register_type("prop", pool_traits: %w[thing colors], sets: %w[colors])
+db.register_role("prop", pool_traits: %w[thing colors], sets: %w[colors])
 db.store("prop", {"thing" => "poster", "colors" => "Red, blue"}, ...)
 # key: prop.poster.blue,red
 ```
@@ -73,7 +96,7 @@ any key.
 
 ```crystal
 db = DataDungeon::DB.new("assets.db", cache_root: "asset-files")
-db.register_type("plug",
+db.register_role("plug",
   pool_traits: %w[art-style rating gender race skin hair-color],
   group_traits: %w[art-style rating gender],
   labels: {"skin" => "skin", "hair-color" => "hair"})
@@ -111,7 +134,7 @@ db.path_for(record)
 A key already in hand is enough: `find_pool(key)`, `get(key)` and
 `get_with_meta(key)` take one, and `find_group(prefix)` a key prefix ending in
 a dot (`group_key_for` gives one). These, and the trait forms without
-`custom:`, are single index lookups. Asset type and trait names are lowercase
+`custom:`, are single index lookups. Role and trait names are lowercase
 letters and digits joined by `-` or `_` (a trait name starts with a letter),
 so they never contain a dot. With `custom:`, the traits before the first
 custom one narrow the candidates by prefix and the rest are checked against
@@ -127,24 +150,24 @@ write. Until then a
 record shows the counts as last written, and a process killed outright
 loses those not yet written: they're a hint for eviction, not a record of plays.
 
-`rename_tag(type, from, to)` renames a tag on all of a type's assets and in
+`rename_tag(role, from, to)` renames a tag on all of a role's assets and in
 its registration; keys hold values, not names, so they normally stay the same.
-`rename_type(from, to)` moves a type's assets and registration to a new name,
+`rename_role(from, to)` moves a role's assets and registration to a new name,
 re-deriving their keys; if `to` already has assets, they join it under its
 registration. Once nothing of `from` is left it changes nothing, so an app
 can keep the call in its start-up until every copy of its store has moved.
 
-The registration is stored in the database. Registering a type again with
+The registration is stored in the database. Registering a role again with
 the same definition changes nothing, and so does changing only what keys
 don't hold (what's embedded, facets, scales, colors, cycles, weights, match
 fields) beyond saving it. Other traits, order, group, labels or sets raise unless given
 `rekey: true`, which re-derives the keys of its assets from their tags.
-A store shared by several applications should register its types in one
+A store shared by several applications should register its roles in one
 place.
 
 ## Takes, superseding and retiring
 
-`get(asset_type, traits)` and `get_with_meta(asset_type, traits)` return the
+`get(role, traits)` and `get_with_meta(role, traits)` return the
 preferred current asset with those traits: the highest `rating` (none counts
 as 0), then the newest by `made_at`, when the content was made, which a
 batch or an import passes (`store(…, made_at: time)`) and which defaults to
@@ -163,7 +186,7 @@ listings, counts, best matches and search; it's still there by id.
 `reinstate(id)` makes one current again (if a take superseded it, it
 supersedes that take in turn). Nothing retires anything by itself, and
 nothing is deleted until the application prunes:
-`prune(asset_type, keep_last: 2, retired_before: time)` deletes a type's
+`prune(role, keep_last: 2, retired_before: time)` deletes a role's
 retired assets, keeping each key's last few or the recent ones.
 
 ```crystal
@@ -173,14 +196,14 @@ db.reinstate(old.not_nil!.id)   # the old take back
 db.prune("speech", keep_last: 3)
 ```
 
-An asset is its bytes, so storing bytes its type already holds raises
+An asset is its bytes, so storing bytes its role already holds raises
 `AlreadyStored` (with the holder's `asset_id`): change that asset's traits
 with `update_asset`, or bring a retired one back with `reinstate`. Storing
 them again with the same traits, as a retry does, just returns the asset.
 
 ## Indexes per consumer
 
-A type's own index serves the order its owner registered. An application
+A role's own index serves the order its owner registered. An application
 asking in another order keeps its own index: it says who it is when it opens
 the store, and registers an index with a name and the traits it usually asks
 by, most selective first.
@@ -192,16 +215,16 @@ db.list_assets("speech", {"bit" => "b1", "beat" => "0"})  # one range of that in
 ```
 
 Applications just ask with traits. A lookup by tags counts where it could
-start, capped so counting is cheap: the range of each index (the type's own,
+start, capped so counting is cheap: the range of each index (the role's own,
 or any consumer's) whose leading traits the query fixes, and each tag's
 rows. It starts from the smallest and checks the other tags on each asset
-there. Each asset has a key in every index of its type, kept current on
+there. Each asset with a role has a key in every index of its role, kept current on
 every write. A consumer changes only its own indexes: registering one again
 changes nothing, other traits raise unless `rekey: true`, and
-`unregister_index` drops one. `indexes(type)` lists every consumer's.
+`unregister_index` drops one. `indexes(role)` lists every consumer's.
 
-Every key is in one table, the type's own among them, so an application
-never builds one: it registers the types it stores, looks assets up by
+Every key is in one table, the role's own among them, so an application
+never builds one: it registers the roles it stores, looks assets up by
 traits, and refers to one asset by its id. Before 0.12 a key was a column
 of the assets table (`pool_key:`). 0.15 no longer converts a store from
 before 0.12: open it read-write once with 0.14 first, which does.
@@ -223,7 +246,7 @@ extension of the file it came from: `source_path:`'s, an upload's, or
 `filename:`'s for bytes, in one part, lowercased, letters and digits
 (`.tar.gz` is `.tgz`), else `.bin`. A known format decides, never the name, so
 the same bytes don't become two objects (DESIGN-formats). Identical bytes are stored
-once and shared by every asset that holds them (of different types), and
+once and shared by every asset that holds them (of different roles), and
 deleting or pruning an asset unlinks its object only when no other asset
 still uses it. Deleting an asset also clears any clip's `transcript_id`
 that names it (0.15.5). `transcript_id` is deprecated: link a transcript
@@ -245,6 +268,10 @@ is past its own (`NewerStoreError`); a DataDungeon older than 0.16.8 doesn't
 check. The copy undoes a conversion and is not a backup: it holds no
 objects, since no conversion touches them, and it's safe to restore only
 until something deletes objects (deleting or pruning assets, `vacuum`).
+0.17 is schema 2: what was each asset's type is its role, renamed in place
+in each table (no row is copied, and an asset with no role has `''`), so
+0.16.8 refuses a store 0.17 has opened. A read-only open of a store not yet
+converted raises `ReadOnlyError`: open it read-write once first.
 
 To move such files into the store, `DB#outside_store` lists the rows recorded
 by an absolute path, and `DB#adopt(record)` copies one row's file to its
@@ -293,7 +320,7 @@ db.named_texts("style", "overlore")  # [{name, version, text}]
 db.set_recipe(id, recipe)             # give an asset made before 0.13 its recipe
 db.add_wordings(id, [rating])         # name words a stored recipe was sent but didn't name
 db.vocabulary                         # the shared tags (rating, subtype) and their values
-DataDungeon::DB::STANDARD_TYPES       # DataDungeon's asset types: name, title, media, what it is
+DataDungeon::DB::STANDARD_ROLES       # DataDungeon's roles: name, title, media, what it's for
 ```
 
 - **What was sent:** `prompt` is the text the provider got: a picture's
@@ -391,7 +418,7 @@ most of the visible picture is, `#rrggbb` in JSON), the box around the
 visible pixels (`content_x/y/w/h`), and for an animation its frames
 (`animation`: count, duration, loops). PNG and WebP, still or animated, and
 TIFF with `data_dungeon/tiff` (below), give all of these; a GIF its size and
-frames and a JPEG its size, from their headers. `measure_images(type, all:)`
+frames and a JPEG its size, from their headers. `measure_images(role, all:)`
 measures pictures stored before (each object is read, which for a bucket is
 a download). Before 0.15.4 a 16-bit PNG with no gamma chunk was read as
 linear light, too bright, and wrongly when interlaced; `all: true` measures
@@ -412,8 +439,8 @@ light are written readably, as `Direction`: `side` front or back, `yaw`
 toward the right (+1) or left, `pitch` from above (+1) or below, in quarter
 turns. A profile facing left in the picture shows the thing's right side,
 yaw +1. Each view has a name, `back-left` or `front from-above` or
-`top-down`, which is also a search word; `view_counts(type)` counts a
-type's pictures by each word of their names (kept as the tag counts are,
+`top-down`, which is also a search word; `view_counts(role)` counts a
+role's pictures by each word of their names (kept as the tag counts are,
 so instant), and the `image_views` SQL view shows views readably at the
 sqlite3 prompt. Tag names starting with `@` are DataDungeon's.
 `ViewWords.view(direction)` and `ViewWords.light(direction)` put a view or
@@ -458,7 +485,7 @@ libtiff. With it, DataDungeon:
   touches, so on transfs a small stroke costs 2.7 MiB over 37 pictures,
   against PNG's 32.9 (transfs-rs's chunk study);
 - **makes a picture's WebP,** a TIFF's or a PNG's: `store_webp(id, tags)`
-  stores it as a new asset of the picture's type, linked `derived-from` it
+  stores it as a new asset of the picture's role, linked `derived-from` it
   with its quality in the link's data. It takes the picture's tags with
   these over them, its description and rating, and the image fields the
   application sets. It isn't permanent, since it can be made again, and
@@ -579,10 +606,11 @@ Run the specs with `crystal spec`. The S3 specs need a server:
 
 ## Browsing, curating and the HTTP API
 
-`asset_types` lists every type with its count of current assets
-(`retired: true`, of retired ones); `tag_keys(type)` a type's tag names and
-`tag_values(type, key)` one tag's values, each with a count. `list_assets`
-gives a page of assets, newest filed first, of one type or of all, filtered
+`roles` lists every role with its count of current assets
+(`retired: true`, of retired ones); `tag_keys(role)` a role's tag names and
+`tag_values(role, key)` one tag's values, each with a count. `list_assets`
+gives a page of assets, newest filed first, of one role, of none
+(`DB::NO_ROLE`) or of all, filtered
 by tags, links and search words. Listings and counts take current assets,
 or with `retired: true` retired ones, `nil` both. `offset` numbers pages (about
 2 ms to skip 100,000 assets); to walk through them all, pass the last
@@ -590,7 +618,7 @@ asset's id as `before` for the next page. `count_assets` counts them all:
 
 ```crystal
 db.list_assets("prop", {"venue" => "boardwalk"})
-db.list_assets(q: "cattacula night")          # the type or tag values (or parts), any order
+db.list_assets(q: "cattacula night")          # the role or tag values (or parts), any order
 db.list_assets(q: "catt* night")              # catt* matches the start of a word
 db.list_assets(q: "red-hair")                 # a labelled trait, only as keys spell it
 db.list_assets(links: {"used-by" => "boardwalk"}, limit: 50, before: last_id)
@@ -599,9 +627,10 @@ db.list_assets("prop", unlinked: "used-by")   # what nothing uses
 db.list_assets("speech", retired: true)       # what was retired or superseded
 db.list_assets(file_hash: hash)               # the assets holding a file, such as a recipe's reference
 db.list_assets(description_hash: rec.description_hash)   # every asset sharing a description
+db.list_assets(DataDungeon::DB::NO_ROLE)      # the assets with no role
 ```
 
-Search words come from a full-text index (SQLite FTS5) of each asset's type
+Search words come from a full-text index (SQLite FTS5) of each asset's role
 and tag values, kept current as assets change. `update_asset(id, tags:,
 description:, flagged:, rating:, permanent:)` edits an asset in place
 without storing its bytes again; a rating and a flag change which asset
@@ -642,17 +671,17 @@ HTTP::Server.new([api, app_handler])
 
 | | |
 |---|---|
-| `GET /types` | types, counts (current and retired), registrations and indexes |
-| `GET /types/:type/tags[/:key]` | tag names, or one tag's values, with counts |
-| `GET /types/:type/views` | how many pictures are seen from each named direction |
-| `GET /assets?type=&q=&tag.<key>=&link.<rel>=&unlinked=&limit=&page=&before=&count=1` | a page of assets with their tags, and `next` (`&meta=1`: each picture's fields and view too) |
+| `GET /types` | roles, counts (current and retired), registrations and indexes |
+| `GET /types/:role/tags[/:key]` | tag names, or one tag's values, with counts (`none`: of the assets with no role) |
+| `GET /types/:role/views` | how many pictures are seen from each named direction |
+| `GET /assets?role=&q=&tag.<key>=&link.<rel>=&unlinked=&limit=&page=&before=&count=1` | a page of assets with their tags, and `next` (`&meta=1`: each picture's fields and view too) |
 | `…?retired=only` or `=include` | retired assets, or all, in listings and counts |
 | `…?field.<name>=<low>..<high>&view=back-left&view.side=&view.yaw=&view.pitch=&view.within=` | by picture fields (and `light.` alike) |
 | `…?file_hash=&description_hash=&text.<kind>=<owner:name>[@<version>]` | by file, by shared description, by a wording a recipe used |
 | `GET /assets/:id`, `/assets/:id/object`, `/assets/:id/links` | an asset with its tags, metadata and links; its bytes; its links |
 | `POST /maintenance/check` | the consistency report |
 | `GET /objects` | every object key the store's rows use, for clearing a shared bucket |
-| `GET /vocabulary` | the shared tags and their values, with their titles; each rating with DataDungeon's words for it; DataDungeon's asset types; the shared tracks |
+| `GET /vocabulary` | the shared tags and their values, with their titles; each rating with DataDungeon's words for it; DataDungeon's roles (`roles`, and `types` as before 0.17); the shared tracks |
 | `GET /assets/:id/tracks[/:name]` | its tracks, or one (404 when it has none of that name) |
 | `POST /assets` | a file added by hand, as `multipart/form-data`: `file` (its `Content-Type` the asset's; its file name gives a format DataDungeon doesn't know its extension) and `asset`, JSON `{type, tags, custom, description, permanent, made_at, supersedes, image}`; stored as not generated, with no recipe; `image` as `PATCH` takes it, plus how to store the file (`{"compression": "normalize", "target_format": "tiff"}` for a TIFF master); 409 with `asset_id` when its type already holds the bytes; 413 over `max_upload` (write token) |
 | `POST /assets/:id/webp` | `{tags, quality}`: the picture's WebP, as an asset of its own (`store_webp`); 409 as above (write token) |
@@ -662,11 +691,11 @@ HTTP::Server.new([api, app_handler])
 | `POST`, `DELETE /assets/:id/links` | link (with `data`) or unlink (write token) |
 | `GET /assets/:id/recipe` | how it was made (404 when it has no recipe) |
 | `POST /assets/:id/retire`, `/assets/:id/reinstate` | retire or reinstate (write token) |
-| `POST /maintenance/prune` | `{type, keep_last, retired_before}`: delete retired assets (write token) |
-| `POST /maintenance/measure` | `{type, all}`: measure stored pictures (write token) |
-| `POST /types/:type/promote`, `/maintenance/vacuum` | (write token) |
-| `GET /search?q=&type=&media=&tag.<key>=&key=&key_prefix=&facet=&limit=&min_score=` | assets by meaning, best first, each with its tags and score (given a searcher, as `dd-serve` with `DD_EMBED_MODEL` has) |
-| `GET /search?type=&facet.<name>=<query>…` | by several facets at once, each with its own query: an asset scores its weakest |
+| `POST /maintenance/prune` | `{role, keep_last, retired_before}`: delete retired assets (write token) |
+| `POST /maintenance/measure` | `{role, all}`: measure stored pictures (write token) |
+| `POST /types/:role/promote`, `/maintenance/vacuum` | (write token) |
+| `GET /search?q=&role=&media=&tag.<key>=&key=&key_prefix=&facet=&limit=&min_score=` | assets by meaning, best first, each with its tags and score (given a searcher, as `dd-serve` with `DD_EMBED_MODEL` has) |
+| `GET /search?role=&facet.<name>=<query>…` | by several facets at once, each with its own query: an asset scores its weakest |
 | `GET /search/status` | the store's embedding model, and how many texts wait to be embedded or failed |
 
 An asset in JSON carries its `key` (`pool_key` before 0.12, and both names
@@ -676,12 +705,12 @@ through 0.12), `rating`, `flagged` and `permanent`, which `PATCH` sets,
 ## Best matches
 
 `require "data_dungeon/matches"` (with the `usearch` shard and its C
-library) adds `DataDungeon::MatchIndex`: for a registered type, the assets
+library) adds `DataDungeon::MatchIndex`: for a registered role, the assets
 closest to what was picked, even when none matches every pick, ranked by
 `score = Σ weight × similarity` over the traits asked for.
 
 ```crystal
-db.register_type("plug", pool_traits: %w[art-style rating race hair skin items],
+db.register_role("plug", pool_traits: %w[art-style rating race hair skin items],
   scales: {"rating" => %w[g pg r x]},  # ordered: near values count as close
   colors: %w[hair skin],               # CSS names or hex codes, by appearance
   sets: %w[items],                     # by shared members
@@ -709,12 +738,12 @@ unless given.
 
 Each asset has a vector built from its tags, one block per trait, whose
 inner product with a query's approximates the score; USearch finds 200
-candidates in one file per type (beside the database), and those are
+candidates in one file per role (beside the database), and those are
 scored exactly. Weights travel with the query, so changing them rebuilds
-nothing; changing a type's traits, scales or colors rebuilds its file from
+nothing; changing a role's traits, scales or colors rebuilds its file from
 the tags. One process owns a store's match files (a lock) and, before each
 query, catches up on every process's writes from the database's change
-log. `DataDungeon::API` answers `GET /types/:type/matches` and
+log. `DataDungeon::API` answers `GET /types/:role/matches` and
 `GET /assets/:id/similar` when given one, as `dd-serve` is. See `DESIGN-best-match.md` and `bench/best_match.cr`: at
 200k assets a query takes about 1.4 ms (3.4 ms with required traits), with
 the exhaustive top 10 found every time.
@@ -728,14 +757,14 @@ which needs the `memo` shard, `~> 0.15.6` (and libmagic; Memo brings crystal-db 
 so sqlite3 0.24). It keeps Memo's tables in the
 same SQLite database and its USearch index file beside it.
 
-**What's embedded** is the type's to say, in its registration: `embed:`
-lists the parts, `description` and tag names. A type registered without
-`embed` isn't embedded, so nothing goes to the embedding model unless an
-app asks. Each asset's text is its description as written, then one
+**What's embedded** is the role's to say, in its registration: `embed:`
+lists the parts, `description` and tag names. A role registered without
+`embed` isn't embedded, nor is an asset with no role, so nothing goes to the
+embedding model unless an app asks. Each asset's text is its description as written, then one
 statement per tag, by name, whatever order `embed` gives:
 
 ```crystal
-db.register_type("drop", pool_traits: %w[world], embed: %w[description subtype])
+db.register_role("drop", pool_traits: %w[world], embed: %w[description subtype])
 # A cosy stone-and-timber scholar's study at night, crowded with books
 # Subtype is scene.
 ```
@@ -746,7 +775,7 @@ exact constraints such as `art-style` and `rating`, which belong in a
 search's `tags:` filter, nor hashes, ids or slugs. A recipe's prompt is never
 embedded: since 0.14 it carries style and rules words many assets share,
 which drown out what differs. Changing `embed` needs no `rekey:`; it embeds
-the type's assets again.
+the role's assets again.
 
 ```crystal
 require "data_dungeon/semantic"
@@ -758,7 +787,7 @@ semantic = DataDungeon::SemanticIndex.new(db,
 semantic.catch_up       # queue what changed, here or in another process; safe to repeat
 semantic.process_queue  # embed it: one worker per store, off the request path
 hits = semantic.search("curly-haired adventurer",
-  asset_type: "plug", tags: {"art-style" => "silver"})
+  role: "plug", tags: {"art-style" => "silver"})
 hits.each { |hit| puts "#{hit.asset.id}: #{hit.score}" }
 db.close
 ```
@@ -779,20 +808,20 @@ takes no writes without `DD_WRITE_TOKEN`. It answers `GET /search` and
 `GET /search/status` (see the API table above). Building it needs the `memo`
 shard beside `usearch` and `awscr-s3`.
 
-A registered type can also declare **facets**: named groups of tags embedded
+A registered role can also declare **facets**: named groups of tags embedded
 separately from the asset's own embedding, so a search can rank one part of
 an asset without the rest diluting it. Each facet is its own Memo source type
-(`<asset_type>.<facet>`) in the same store, written the same way;
+(`<role>.<facet>`) in the same store, written the same way;
 `description` names the asset's description.
 
 ```crystal
-db.register_type("drop", pool_traits: %w[city rooms],
+db.register_role("drop", pool_traits: %w[city rooms],
   facets: {"location" => %w[neighborhood view], "interior" => %w[style finishes description]})
 
-semantic.search("sunny loft with exposed brick", asset_type: "drop", facet: "interior")
+semantic.search("sunny loft with exposed brick", role: "drop", facet: "interior")
 semantic.search_facets({"location" => "quiet street near a park",
                         "interior" => "sunny loft with exposed brick"},
-  asset_type: "drop", key_prefix: db.group_key_for("drop", {"city" => "oslo"}, 1))
+  role: "drop", key_prefix: db.group_key_for("drop", {"city" => "oslo"}, 1))
 ```
 
 `search_facets` keeps only assets that have every facet named, and scores
@@ -809,7 +838,7 @@ tested against real queries.
 
 Search can also filter by `media` (`"image"`, `"audio"`, `"text"`, `"video"`, …).
 
-For a registered type, `key:` ranks only the assets with one key and
+For a registered role, `key:` ranks only the assets with one key and
 `key_prefix:` only those whose leading traits match, such as every picture of
 one portrait:
 

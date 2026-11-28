@@ -81,7 +81,7 @@ describe "DataDungeon::DB tag filters" do
       # Before 0.11 an asset could lose its key to another (a single-best
       # collision); opening such a store keys it again.
       db.connection.exec("DELETE FROM asset_keys WHERE asset_id = ?", a.id)
-      db.connection.exec("UPDATE asset_types SET key_scheme = 3")
+      db.connection.exec("UPDATE roles SET key_scheme = 3")
       reopened = DataDungeon::DB.new(db.path)
       reopened.find_asset_by_id(a.id).not_nil!.key.should eq "plug.golden.pg.f.human"
       reopened.find_assets_by_tags("plug", filter).map(&.id).should eq [a.id, b.id]

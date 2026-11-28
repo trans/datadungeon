@@ -36,7 +36,7 @@ describe "DataDungeon::DB browsing" do
       store_backdrop(db, "golden", "pg", "a")
       store_backdrop(db, "silver", "pg", "b")
       # An unregistered type's asset, as a store from before 0.12 could hold.
-      db.connection.exec("INSERT INTO assets (asset_type, media, content_type, file_path, created_at, made_at) " \
+      db.connection.exec("INSERT INTO assets (role, media, content_type, file_path, created_at, made_at) " \
                          "VALUES ('legacy', 'image', 'image/webp', 'l.webp', '2026-01-01', '2026-01-01')")
 
       db.asset_types.should eq({"drop" => 2, "legacy" => 1, "speech" => 0})

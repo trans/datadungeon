@@ -38,16 +38,16 @@ end
 # An asset of a type nobody has registered, as a store from before 0.12 could
 # hold one: written straight into the tables, since storing now needs a
 # registered type.
-private def store_legacy(db : DataDungeon::DB, asset_type : String, tags : Hash(String, String),
+private def store_legacy(db : DataDungeon::DB, role : String, tags : Hash(String, String),
                          made_at : String = "2026-01-01 00:00:00") : Int64
   conn = db.connection
-  conn.exec("INSERT INTO assets (asset_type, media, content_type, file_path, created_at, made_at) " \
-            "VALUES (?, 'image', 'image/webp', ?, ?, ?)", asset_type, "#{asset_type}/#{Random::Secure.hex(4)}.webp",
+  conn.exec("INSERT INTO assets (role, media, content_type, file_path, created_at, made_at) " \
+            "VALUES (?, 'image', 'image/webp', ?, ?, ?)", role, "#{role}/#{Random::Secure.hex(4)}.webp",
     made_at, made_at)
   id = conn.scalar("SELECT last_insert_rowid()").as(Int64)
   tags.each do |key, value|
-    conn.exec("INSERT INTO asset_tags (asset_id, asset_type, tag_key, tag_value) VALUES (?, ?, ?, ?)",
-      id, asset_type, key, value)
+    conn.exec("INSERT INTO asset_tags (asset_id, role, tag_key, tag_value) VALUES (?, ?, ?, ?)",
+      id, role, key, value)
   end
   id
 end
@@ -115,7 +115,7 @@ describe "DataDungeon::DB type registry" do
       expect_raises(ArgumentError, /lowercase/) { db.register_type("data", pool_traits: %w[hair-]) }
       expect_raises(ArgumentError, /lowercase/) { db.register_type("data", pool_traits: %w[hair--color]) }
       expect_raises(ArgumentError, /twice/) { db.register_type("data", pool_traits: %w[race race]) }
-      expect_raises(ArgumentError, /asset type/) { db.register_type("hero.shot", pool_traits: %w[race]) }
+      expect_raises(ArgumentError, /hero.shot isn't one of DataDungeon's roles/) { db.register_type("hero.shot", pool_traits: %w[race]) }
       expect_raises(ArgumentError, /first pool traits/) do
         db.register_type("data", pool_traits: %w[race rating], group_traits: %w[rating])
       end
@@ -428,7 +428,7 @@ describe "DataDungeon::DB type registry" do
 
         # Simulate keys written in an older format.
         reopened.connection.exec("UPDATE asset_keys SET key = 'stale'")
-        reopened.connection.exec("UPDATE asset_types SET key_scheme = 0")
+        reopened.connection.exec("UPDATE roles SET key_scheme = 0")
       ensure
         reopened.close
       end
@@ -577,20 +577,16 @@ describe "DataDungeon::DB type registry" do
       db.rename_type("hero_shot", "plug").should eq 1
       db.find_assets_by_tags("plug", {"style" => "golden"}).map(&.id).should eq [id]
       db.find_asset_by_id(id).not_nil!.key.should be_nil
-      expect_raises(ArgumentError, /asset type/) { db.rename_type("plug", "hero.shot") }
+      expect_raises(ArgumentError, /role "hero.shot"/) { db.rename_type("plug", "hero.shot") }
     end
   end
 
-  it "reads a store no 0.15.7 has opened read-write as embedding nothing, and adds what it embeds on opening" do
+  it "adds what a role embeds to a store no 0.15.7 has opened, on opening it read-write" do
     with_db("dd-embed-older") do |db, dir|
       db.register_type("drop", pool_traits: %w[world], embed: %w[description])
-      db.connection.exec("ALTER TABLE asset_types DROP COLUMN embed")
-      older = DataDungeon::DB.new(File.join(dir, "assets.db"), read_only: true)
-      begin
-        older.registration("drop").not_nil!.embed.should be_empty
-        older.registration("drop").not_nil!.pool_traits.should eq %w[world]
-      ensure
-        older.close
+      db.connection.exec("ALTER TABLE roles DROP COLUMN embed")
+      expect_raises(DataDungeon::ReadOnlyError, /needs upgrading/) do
+        DataDungeon::DB.new(File.join(dir, "assets.db"), read_only: true)
       end
       reopened = open_db(dir)
       begin
@@ -604,13 +600,13 @@ describe "DataDungeon::DB type registry" do
 
   it "takes only DataDungeon's asset types (0.16), and moves a store's older ones onto them" do
     with_db("dd-reg-standard") do |db, dir|
-      expect_raises(ArgumentError, /room isn't one of DataDungeon's asset types.*subtype tag/) do
+      expect_raises(ArgumentError, /room isn't one of DataDungeon's roles.*subtype tag/) do
         db.register_type("room", pool_traits: %w[game])
       end
       db.registration("room").should be_nil
 
       # A registration from before 0.16 still opens, reads and moves.
-      db.connection.exec("INSERT INTO asset_types (asset_type, pool_traits, group_traits, key_scheme) " \
+      db.connection.exec("INSERT INTO roles (role, pool_traits, group_traits, key_scheme) " \
                          "VALUES ('room', '[\"game\"]', '[]', ?)", DataDungeon::TraitKey::SCHEME)
       id = store_legacy(db, "room", {"game" => "zork1"})
       db.close
@@ -618,10 +614,10 @@ describe "DataDungeon::DB type registry" do
       begin
         reopened.registration("room").not_nil!.pool_traits.should eq %w[game]
         reopened.list_assets("room").map(&.id).should eq [id]
-        expect_raises(ArgumentError, /room isn't one of DataDungeon's asset types/) do
+        expect_raises(ArgumentError, /room isn't one of DataDungeon's roles/) do
           reopened.store("room", {"game" => "zork2"}, bytes: "r".to_slice, content_type: "image/webp")
         end
-        expect_raises(ArgumentError, /attic isn't one of DataDungeon's asset types/) { reopened.rename_type("room", "attic") }
+        expect_raises(ArgumentError, /attic isn't one of DataDungeon's roles/) { reopened.rename_type("room", "attic") }
         reopened.list_assets("room").map(&.id).should eq [id] # unchanged
 
         reopened.register_type("drop", pool_traits: %w[subtype game], group_traits: %w[subtype])

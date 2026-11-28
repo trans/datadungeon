@@ -37,8 +37,13 @@ module DataDungeon
     # header), so anything can read it without DataDungeon (`sqlite3
     # assets.db "PRAGMA user_version"`). It goes up by one with each release
     # that converts a store. 0 is a store no DataDungeon since 0.16.8 has
-    # opened, known by its tables.
-    SCHEMA = 1
+    # opened, known by its tables. 1 is 0.16.8's; 2 is 0.17's, where what
+    # was an asset's type is its role, which it may have none of.
+    SCHEMA = 2
+
+    # What `list_assets`, `count_assets` and `?role=` take for the assets
+    # with no role. No role has the name.
+    NO_ROLE = "none"
 
     @db : ::DB::Database
     @indexer : AssetIndexer? = nil
@@ -54,11 +59,8 @@ module DataDungeon
     @usage_lock = Mutex.new
     @usage_count = 0
     @usage_try_at = USAGE_WRITE_AT
-    # Registered asset types, loaded from asset_types when the DB opens.
+    # Registered roles, loaded from the roles table when the DB opens.
     @types = {} of String => AssetType
-    # Whether asset_types has its `embed` column (a read-only open of a store
-    # no 0.15.7 has opened yet has none).
-    @embed_kept = true
     getter? read_only = false
     # The database file.
     getter path : String
@@ -180,7 +182,7 @@ module DataDungeon
     ASSETS_SCHEMA = <<-SQL
       CREATE TABLE IF NOT EXISTS assets (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        asset_type    TEXT NOT NULL,
+        role          TEXT NOT NULL,
         media         TEXT NOT NULL,
         content_type  TEXT NOT NULL,
         file_path     TEXT NOT NULL,
@@ -199,12 +201,13 @@ module DataDungeon
       )
     SQL
 
-    # An asset's keys are in asset_keys, its type's own index among them.
+    # An asset's keys are in asset_keys, its role's own index among them.
+    # An asset with no role has the role ''.
     ASSETS_INDEXES = <<-SQL
-      CREATE INDEX IF NOT EXISTS idx_assets_type
-        ON assets(asset_type);
+      CREATE INDEX IF NOT EXISTS idx_assets_role
+        ON assets(role);
       CREATE INDEX IF NOT EXISTS idx_assets_retired
-        ON assets(asset_type, id) WHERE retired_at IS NOT NULL;
+        ON assets(role, id) WHERE retired_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_assets_file_path
         ON assets(file_path);
       CREATE INDEX IF NOT EXISTS idx_assets_file_hash
@@ -219,16 +222,16 @@ module DataDungeon
         tag_key   TEXT NOT NULL,
         tag_value TEXT NOT NULL,
         custom    INTEGER NOT NULL DEFAULT 0,
-        asset_type TEXT NOT NULL,
+        role      TEXT NOT NULL,
         PRIMARY KEY (asset_id, tag_key),
         FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
       )
     SQL
 
-    # Tag ranges are per type, so a lookup never walks other types' tags.
+    # Tag ranges are per role, so a lookup never walks other roles' tags.
     ASSET_TAGS_INDEX = <<-SQL
-      CREATE INDEX IF NOT EXISTS idx_tags_type_kv
-        ON asset_tags(asset_type, tag_key, tag_value)
+      CREATE INDEX IF NOT EXISTS idx_tags_role_kv
+        ON asset_tags(role, tag_key, tag_value)
     SQL
 
     # Tag filters across all types.
@@ -272,35 +275,35 @@ module DataDungeon
     # every write keeps them right. An empty tag name is refused for that.
     ASSET_TAG_COUNTS_SCHEMA = <<-SQL
       CREATE TABLE IF NOT EXISTS asset_tag_counts (
-        asset_type TEXT NOT NULL,
+        role       TEXT NOT NULL,
         tag_key    TEXT NOT NULL,
         tag_value  TEXT NOT NULL,
         current    INTEGER NOT NULL DEFAULT 0,
         retired    INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (asset_type, tag_key, tag_value)
+        PRIMARY KEY (role, tag_key, tag_value)
       ) WITHOUT ROWID
     SQL
 
     # The counts as the tables have them, for checking the triggers kept them.
     COUNT_TAGS = [<<-SQL, <<-SQL, <<-SQL]
-      INSERT INTO asset_tag_counts (asset_type, tag_key, tag_value, current, retired)
-      SELECT t.asset_type, t.tag_key, t.tag_value, SUM(a.retired_at IS NULL), SUM(a.retired_at IS NOT NULL)
+      INSERT INTO asset_tag_counts (role, tag_key, tag_value, current, retired)
+      SELECT t.role, t.tag_key, t.tag_value, SUM(a.retired_at IS NULL), SUM(a.retired_at IS NOT NULL)
       FROM asset_tags t JOIN assets a ON a.id = t.asset_id
-      GROUP BY t.asset_type, t.tag_key, t.tag_value
+      GROUP BY t.role, t.tag_key, t.tag_value
     SQL
-      INSERT INTO asset_tag_counts (asset_type, tag_key, tag_value, current, retired)
-      SELECT asset_type, '', '', SUM(retired_at IS NULL), SUM(retired_at IS NOT NULL)
-      FROM assets GROUP BY asset_type
+      INSERT INTO asset_tag_counts (role, tag_key, tag_value, current, retired)
+      SELECT role, '', '', SUM(retired_at IS NULL), SUM(retired_at IS NOT NULL)
+      FROM assets GROUP BY role
     SQL
-      INSERT INTO asset_tag_counts (asset_type, tag_key, tag_value, current, retired)
-      SELECT asset_type, '@view', word, SUM(retired_at IS NULL), SUM(retired_at IS NOT NULL) FROM (
-        SELECT a.asset_type, a.retired_at, CASE WHEN instr(im.view_name, ' ') > 0
+      INSERT INTO asset_tag_counts (role, tag_key, tag_value, current, retired)
+      SELECT role, '@view', word, SUM(retired_at IS NULL), SUM(retired_at IS NOT NULL) FROM (
+        SELECT a.role, a.retired_at, CASE WHEN instr(im.view_name, ' ') > 0
           THEN substr(im.view_name, 1, instr(im.view_name, ' ') - 1) ELSE im.view_name END AS word
         FROM image_meta im JOIN assets a ON a.id = im.asset_id WHERE im.view_name IS NOT NULL
         UNION ALL
-        SELECT a.asset_type, a.retired_at, substr(im.view_name, instr(im.view_name, ' ') + 1)
+        SELECT a.role, a.retired_at, substr(im.view_name, instr(im.view_name, ' ') + 1)
         FROM image_meta im JOIN assets a ON a.id = im.asset_id WHERE instr(im.view_name, ' ') > 0
-      ) GROUP BY asset_type, word
+      ) GROUP BY role, word
     SQL
 
     # The words of a view's name (`back-left from-above`), one or two, as a
@@ -316,24 +319,24 @@ module DataDungeon
     private def self.view_count_sql(name : String, type : String, current : String, retired : String,
                                     taking = false) : String
       words = view_words(name)
-      return "INSERT INTO asset_tag_counts (asset_type, tag_key, tag_value, current, retired) " \
+      return "INSERT INTO asset_tag_counts (role, tag_key, tag_value, current, retired) " \
              "SELECT #{type}, '@view', word, #{current}, #{retired} FROM (#{words}) WHERE #{type} IS NOT NULL " \
              "ON CONFLICT DO UPDATE SET current = current + excluded.current, retired = retired + excluded.retired;" unless taking
       "UPDATE asset_tag_counts SET current = current - (#{current}), retired = retired - (#{retired}) " \
-      "WHERE asset_type = #{type} AND tag_key = '@view' AND tag_value IN (#{words}); " \
-      "DELETE FROM asset_tag_counts WHERE asset_type = #{type} AND tag_key = '@view' AND current = 0 AND retired = 0;"
+      "WHERE role = #{type} AND tag_key = '@view' AND tag_value IN (#{words}); " \
+      "DELETE FROM asset_tag_counts WHERE role = #{type} AND tag_key = '@view' AND current = 0 AND retired = 0;"
     end
 
     # Trigger SQL adding `current` and `retired` (each 1 or 0) to a count,
     # or with `taking` taking them away and dropping the count at 0.
     private def self.count_sql(type : String, key : String, value : String, current : String, retired : String,
                                taking = false) : String
-      return "INSERT INTO asset_tag_counts (asset_type, tag_key, tag_value, current, retired) " \
+      return "INSERT INTO asset_tag_counts (role, tag_key, tag_value, current, retired) " \
              "VALUES (#{type}, #{key}, #{value}, #{current}, #{retired}) " \
              "ON CONFLICT DO UPDATE SET current = current + excluded.current, retired = retired + excluded.retired;" unless taking
       "UPDATE asset_tag_counts SET current = current - (#{current}), retired = retired - (#{retired}) " \
-      "WHERE asset_type = #{type} AND tag_key = #{key} AND tag_value = #{value}; " \
-      "DELETE FROM asset_tag_counts WHERE asset_type = #{type} AND tag_key = #{key} " \
+      "WHERE role = #{type} AND tag_key = #{key} AND tag_value = #{value}; " \
+      "DELETE FROM asset_tag_counts WHERE role = #{type} AND tag_key = #{key} " \
       "AND tag_value = #{value} AND current = 0 AND retired = 0;"
     end
 
@@ -345,48 +348,48 @@ module DataDungeon
     TAG_COUNT_TRIGGERS = [
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS asset_tags_counted AFTER INSERT ON asset_tags BEGIN
-          #{count_sql("new.asset_type", "new.tag_key", "new.tag_value",
+          #{count_sql("new.role", "new.tag_key", "new.tag_value",
               "ifnull((SELECT retired_at IS NULL FROM assets WHERE id = new.asset_id), 1)",
               "ifnull((SELECT retired_at IS NOT NULL FROM assets WHERE id = new.asset_id), 0)")}
         END
       SQL
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS asset_tags_uncounted AFTER DELETE ON asset_tags BEGIN
-          #{count_sql("old.asset_type", "old.tag_key", "old.tag_value",
+          #{count_sql("old.role", "old.tag_key", "old.tag_value",
               "ifnull((SELECT retired_at IS NULL FROM assets WHERE id = old.asset_id), 1)",
               "ifnull((SELECT retired_at IS NOT NULL FROM assets WHERE id = old.asset_id), 0)", taking: true)}
         END
       SQL
       <<-SQL,
-        CREATE TRIGGER IF NOT EXISTS asset_tags_recounted AFTER UPDATE OF asset_type, tag_key, tag_value ON asset_tags BEGIN
-          #{count_sql("old.asset_type", "old.tag_key", "old.tag_value",
+        CREATE TRIGGER IF NOT EXISTS asset_tags_recounted AFTER UPDATE OF role, tag_key, tag_value ON asset_tags BEGIN
+          #{count_sql("old.role", "old.tag_key", "old.tag_value",
               "ifnull((SELECT retired_at IS NULL FROM assets WHERE id = old.asset_id), 1)",
               "ifnull((SELECT retired_at IS NOT NULL FROM assets WHERE id = old.asset_id), 0)", taking: true)}
-          #{count_sql("new.asset_type", "new.tag_key", "new.tag_value",
+          #{count_sql("new.role", "new.tag_key", "new.tag_value",
               "ifnull((SELECT retired_at IS NULL FROM assets WHERE id = new.asset_id), 1)",
               "ifnull((SELECT retired_at IS NOT NULL FROM assets WHERE id = new.asset_id), 0)")}
         END
       SQL
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS assets_counted AFTER INSERT ON assets BEGIN
-          #{count_sql("new.asset_type", "''", "''", "new.retired_at IS NULL", "new.retired_at IS NOT NULL")}
+          #{count_sql("new.role", "''", "''", "new.retired_at IS NULL", "new.retired_at IS NOT NULL")}
         END
       SQL
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS assets_uncounted BEFORE DELETE ON assets BEGIN
           DELETE FROM asset_tags WHERE asset_id = old.id;
           DELETE FROM image_meta WHERE asset_id = old.id;
-          #{count_sql("old.asset_type", "''", "''", "old.retired_at IS NULL", "old.retired_at IS NOT NULL", taking: true)}
+          #{count_sql("old.role", "''", "''", "old.retired_at IS NULL", "old.retired_at IS NOT NULL", taking: true)}
         END
       SQL
       <<-SQL,
-        CREATE TRIGGER IF NOT EXISTS assets_type_recounted AFTER UPDATE OF asset_type ON assets
-        WHEN old.asset_type <> new.asset_type BEGIN
-          #{count_sql("old.asset_type", "''", "''", "old.retired_at IS NULL", "old.retired_at IS NOT NULL", taking: true)}
-          #{count_sql("new.asset_type", "''", "''", "new.retired_at IS NULL", "new.retired_at IS NOT NULL")}
-          #{view_count_sql("(SELECT view_name FROM image_meta WHERE asset_id = new.id)", "old.asset_type",
+        CREATE TRIGGER IF NOT EXISTS assets_type_recounted AFTER UPDATE OF role ON assets
+        WHEN old.role <> new.role BEGIN
+          #{count_sql("old.role", "''", "''", "old.retired_at IS NULL", "old.retired_at IS NOT NULL", taking: true)}
+          #{count_sql("new.role", "''", "''", "new.retired_at IS NULL", "new.retired_at IS NOT NULL")}
+          #{view_count_sql("(SELECT view_name FROM image_meta WHERE asset_id = new.id)", "old.role",
               "old.retired_at IS NULL", "old.retired_at IS NOT NULL", taking: true)}
-          #{view_count_sql("(SELECT view_name FROM image_meta WHERE asset_id = new.id)", "new.asset_type",
+          #{view_count_sql("(SELECT view_name FROM image_meta WHERE asset_id = new.id)", "new.role",
               "new.retired_at IS NULL", "new.retired_at IS NOT NULL")}
         END
       SQL
@@ -396,18 +399,18 @@ module DataDungeon
           UPDATE asset_tag_counts
           SET current = current + iif(new.retired_at IS NULL, 1, -1),
               retired = retired - iif(new.retired_at IS NULL, 1, -1)
-          FROM (SELECT asset_type, tag_key, tag_value FROM asset_tags WHERE asset_id = new.id
-                UNION ALL SELECT new.asset_type, '', ''
-                UNION ALL SELECT new.asset_type, '@view', word
+          FROM (SELECT role, tag_key, tag_value FROM asset_tags WHERE asset_id = new.id
+                UNION ALL SELECT new.role, '', ''
+                UNION ALL SELECT new.role, '@view', word
                   FROM (#{view_words("(SELECT view_name FROM image_meta WHERE asset_id = new.id)")})) AS t
-          WHERE asset_tag_counts.asset_type = t.asset_type AND asset_tag_counts.tag_key = t.tag_key
+          WHERE asset_tag_counts.role = t.role AND asset_tag_counts.tag_key = t.tag_key
             AND asset_tag_counts.tag_value = t.tag_value;
         END
       SQL
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS image_view_counted AFTER INSERT ON image_meta
         WHEN new.view_name IS NOT NULL BEGIN
-          #{view_count_sql("new.view_name", "(SELECT asset_type FROM assets WHERE id = new.asset_id)",
+          #{view_count_sql("new.view_name", "(SELECT role FROM assets WHERE id = new.asset_id)",
               "(SELECT retired_at IS NULL FROM assets WHERE id = new.asset_id)",
               "(SELECT retired_at IS NOT NULL FROM assets WHERE id = new.asset_id)")}
         END
@@ -415,10 +418,10 @@ module DataDungeon
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS image_view_recounted AFTER UPDATE OF view_name ON image_meta
         WHEN old.view_name IS NOT new.view_name BEGIN
-          #{view_count_sql("old.view_name", "(SELECT asset_type FROM assets WHERE id = old.asset_id)",
+          #{view_count_sql("old.view_name", "(SELECT role FROM assets WHERE id = old.asset_id)",
               "(SELECT retired_at IS NULL FROM assets WHERE id = old.asset_id)",
               "(SELECT retired_at IS NOT NULL FROM assets WHERE id = old.asset_id)", taking: true)}
-          #{view_count_sql("new.view_name", "(SELECT asset_type FROM assets WHERE id = new.asset_id)",
+          #{view_count_sql("new.view_name", "(SELECT role FROM assets WHERE id = new.asset_id)",
               "(SELECT retired_at IS NULL FROM assets WHERE id = new.asset_id)",
               "(SELECT retired_at IS NOT NULL FROM assets WHERE id = new.asset_id)")}
         END
@@ -426,7 +429,7 @@ module DataDungeon
       <<-SQL,
         CREATE TRIGGER IF NOT EXISTS image_view_uncounted AFTER DELETE ON image_meta
         WHEN old.view_name IS NOT NULL BEGIN
-          #{view_count_sql("old.view_name", "(SELECT asset_type FROM assets WHERE id = old.asset_id)",
+          #{view_count_sql("old.view_name", "(SELECT role FROM assets WHERE id = old.asset_id)",
               "(SELECT retired_at IS NULL FROM assets WHERE id = old.asset_id)",
               "(SELECT retired_at IS NOT NULL FROM assets WHERE id = old.asset_id)", taking: true)}
         END
@@ -444,11 +447,11 @@ module DataDungeon
     ASSET_INDEXES_SCHEMA = <<-SQL
       CREATE TABLE IF NOT EXISTS asset_indexes (
         id         INTEGER PRIMARY KEY,
-        asset_type TEXT NOT NULL,
+        role       TEXT NOT NULL,
         consumer   TEXT NOT NULL,
         name       TEXT NOT NULL,
         traits     TEXT NOT NULL,
-        UNIQUE (asset_type, consumer, name)
+        UNIQUE (role, consumer, name)
       )
     SQL
 
@@ -466,9 +469,9 @@ module DataDungeon
     # An assets row (alias `a`) as read_asset_record reads it, with its key
     # in its type's own index.
     ASSET_COLUMNS = <<-SQL
-      a.id, a.asset_type, a.media, a.content_type, a.file_path,
+      a.id, a.role, a.media, a.content_type, a.file_path,
       (SELECT k.key FROM asset_indexes i JOIN asset_keys k ON k.index_id = i.id AND k.asset_id = a.id
-       WHERE i.asset_type = a.asset_type AND i.consumer = '' AND i.name = '') AS key,
+       WHERE i.role = a.role AND i.consumer = '' AND i.name = '') AS key,
       a.file_hash, a.created_at, a.last_used_at, a.use_count, a.permanent, a.generator,
       (SELECT generation FROM recipe_legacy WHERE asset_id = a.id) AS generation,
       (SELECT text FROM texts WHERE id = a.description_id) AS description,
@@ -478,7 +481,7 @@ module DataDungeon
     SQL
 
     # The id of a type's own index, for a query taking the type as an argument.
-    OWN_INDEX = "(SELECT id FROM asset_indexes WHERE asset_type = ? AND consumer = '' AND name = '')"
+    OWN_INDEX = "(SELECT id FROM asset_indexes WHERE role = ? AND consumer = '' AND name = '')"
 
     # Each asset's type and tag values as words, for `list_assets(q:)`:
     # lowercase, with dashes and underscores inside a word (`red-hair`) and a
@@ -499,9 +502,9 @@ module DataDungeon
       ) WITHOUT ROWID
     SQL
 
-    ASSET_TYPES_SCHEMA = <<-SQL
-      CREATE TABLE IF NOT EXISTS asset_types (
-        asset_type   TEXT PRIMARY KEY,
+    ROLES_SCHEMA = <<-SQL
+      CREATE TABLE IF NOT EXISTS roles (
+        role         TEXT PRIMARY KEY,
         pool_traits  TEXT NOT NULL,
         group_traits TEXT NOT NULL,
         labels       TEXT NOT NULL DEFAULT '{}',
@@ -697,6 +700,7 @@ module DataDungeon
             stamp = schema_of(conn) # another process may have converted it meanwhile
             refuse_newer(stamp)
             raise BEFORE_012 if before_012?(conn)
+            migrate_roles(conn)
             conn.exec(ASSETS_SCHEMA)
             conn.exec(TEXTS_SCHEMA)
             RECIPE_SCHEMAS.split(";").each { |sql| conn.exec(sql.strip) unless sql.strip.empty? }
@@ -709,9 +713,9 @@ module DataDungeon
             ASSETS_INDEXES.split(";").each { |sql| conn.exec(sql.strip) unless sql.strip.empty? }
             conn.exec(ASSET_TAGS_SCHEMA)
             conn.exec(ASSET_TAGS_INDEX)
-            conn.exec(ASSET_TYPES_SCHEMA)
-            unless table_columns(conn, "asset_types").has_key?("embed") # 0.15.7
-              conn.exec("ALTER TABLE asset_types ADD COLUMN embed TEXT NOT NULL DEFAULT '[]'")
+            conn.exec(ROLES_SCHEMA)
+            unless table_columns(conn, "roles").has_key?("embed") # 0.15.7
+              conn.exec("ALTER TABLE roles ADD COLUMN embed TEXT NOT NULL DEFAULT '[]'")
             end
             conn.exec(ASSET_CHANGES_SCHEMA)
             conn.exec(IMAGE_META_SCHEMA)
@@ -782,6 +786,26 @@ module DataDungeon
       target
     end
 
+    # 0.17: what was an asset's type is its role, which it may have none of
+    # (DESIGN-formats). The column asset_type is role in each table that has
+    # it, and asset_types is roles; an asset with no role has ''. SQLite
+    # renames in place, without copying a row. The triggers and indexes that
+    # name the old names go first, and the view (which SQLite parses again
+    # on a rename, and which some builds can't read); setup_schema makes
+    # them again.
+    private def migrate_roles(conn : ::DB::Connection) : Nil
+      return unless table_columns(conn, "assets").has_key?("asset_type")
+      TAG_COUNT_TRIGGER_NAMES.each { |name| conn.exec("DROP TRIGGER IF EXISTS #{name}") }
+      conn.exec("DROP VIEW IF EXISTS image_views")
+      conn.exec("DROP INDEX IF EXISTS idx_assets_type")
+      conn.exec("DROP INDEX IF EXISTS idx_tags_type_kv")
+      %w[assets asset_tags asset_tag_counts asset_indexes asset_types].each do |table|
+        next unless table_columns(conn, table).has_key?("asset_type")
+        conn.exec("ALTER TABLE #{table} RENAME COLUMN asset_type TO role")
+      end
+      conn.exec("ALTER TABLE asset_types RENAME TO roles") unless table_columns(conn, "asset_types").empty?
+    end
+
     # 0.15 dropped the conversions from before 0.12 (Thomas, 2026-10-17):
     # a store last opened by an older DataDungeon, whose keys were still a
     # column of its assets, is opened once by 0.14 first.
@@ -806,18 +830,15 @@ module DataDungeon
         @schema = stamp
         assets = table_columns(conn, "assets")
         named = table_columns(conn, "named_texts")
-        current = assets.has_key?("description_id") && !assets.has_key?("generation") &&
+        current = assets.has_key?("role") && assets.has_key?("description_id") && !assets.has_key?("generation") &&
                   named.has_key?("kind") && !named.has_key?("purpose") &&
                   table_columns(conn, "recipes").has_key?("prompt_id") &&
                   table_columns(conn, "recipe_fields").empty? &&
+                  table_columns(conn, "roles").has_key?("embed") &&
                   %w[image_meta image_animation image_keyframes audio_meta video_meta text_meta asset_links asset_search asset_search_terms asset_changes
-                    asset_indexes asset_keys asset_tag_counts texts recipe_settings named_texts recipes recipe_wordings
+                    asset_indexes asset_keys asset_tag_counts asset_tracks texts recipe_settings named_texts recipes recipe_wordings
                     recipe_legacy vocabulary_tags vocabulary_values].none? { |table| table_columns(conn, table).empty? }
         raise ReadOnlyError.new("The database needs upgrading: open it read-write once first") unless current
-        # Added in 0.15.3, so a store not yet opened by it reads as having no tracks.
-        @tracks_kept = !table_columns(conn, "asset_tracks").empty?
-        # Added in 0.15.7: before it, no type was embedded.
-        @embed_kept = table_columns(conn, "asset_types").has_key?("embed")
       end
     end
 
@@ -897,13 +918,14 @@ module DataDungeon
 
     # ── Store ──
 
-    # Index a file whose path the caller owns. The type must be registered:
+    # Index a file whose path the caller owns. A role must be registered:
     # DataDungeon normalizes the trait tags and derives the asset's keys from
-    # them. `custom` names the tags whose values are not among the
+    # them. With no role (nil) the tags are kept as given and the asset has
+    # no key. `custom` names the tags whose values are not among the
     # application's standard choices; they are keyed like any other value
     # and can later be promoted.
     def store_asset(
-      asset_type : String,
+      role : String?,
       media : String,
       content_type : String,
       file_path : String,
@@ -924,12 +946,12 @@ module DataDungeon
       recipe : Recipe? = nil,
     ) : Int64
       writable!
-      validate_store(asset_type, media, tags, custom, image, audio, video, text)
+      validate_store(role, media, tags, custom, image, audio, video, text)
       if recipe
         recipe.check
         check_wordings(recipe)
       end
-      tags = normalize_traits(registered(asset_type), tags)
+      tags = normalize_tags(role, tags)
 
       now = Time.utc.to_s(TIME_FORMAT)
       asset_id = 0_i64
@@ -939,12 +961,12 @@ module DataDungeon
           conn.exec(
             <<-SQL,
             INSERT INTO assets
-            (asset_type, media, content_type, file_path, file_hash,
+            (role, media, content_type, file_path, file_hash,
              created_at, last_used_at, use_count, permanent,
              generator, description_id, generated, rating, flagged, made_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, 0, ?)
           SQL
-            asset_type, media, content_type, file_path, file_hash,
+            role || "", media, content_type, file_path, file_hash,
             now, now, permanent ? 1 : 0,
             generator, description.presence.try { |words| put_text(conn, words) }, generated ? 1 : 0,
             made_at.try(&.to_s(TIME_FORMAT)) || now
@@ -957,8 +979,8 @@ module DataDungeon
 
           tags.each do |k, v|
             conn.exec(
-              "INSERT INTO asset_tags (asset_id, asset_type, tag_key, tag_value, custom) VALUES (?, ?, ?, ?, ?)",
-              asset_id, asset_type, k, v, custom.includes?(k) ? 1 : 0
+              "INSERT INTO asset_tags (asset_id, role, tag_key, tag_value, custom) VALUES (?, ?, ?, ?, ?)",
+              asset_id, role || "", k, v, custom.includes?(k) ? 1 : 0
             )
           end
 
@@ -1011,12 +1033,19 @@ module DataDungeon
       asset_id
     end
 
+    # `store_asset` with the role by its name before 0.17, `asset_type:`.
+    def store_asset(*, asset_type : String?, media : String, content_type : String, file_path : String, **options) : Int64
+      store_asset(asset_type, media, content_type, file_path, **options)
+    end
+
     private def validate_store(
-      asset_type : String, media : String, tags : Hash(String, String), custom : Array(String),
+      role : String?, media : String, tags : Hash(String, String), custom : Array(String),
       image : ImageMeta?, audio : AudioMeta?, video : VideoMeta?, text : TextMeta?,
     ) : Nil
-      registered(asset_type)
-      standard!(asset_type) # a registration from before 0.16 may hold another name
+      if role
+        registered(role)
+        standard!(role) # a registration from before 0.16 may hold another name
+      end
       unless (unknown = custom - tags.keys).empty?
         raise ArgumentError.new("custom names #{unknown.join(", ")}, which have no tag")
       end
@@ -1048,17 +1077,19 @@ module DataDungeon
     #
     # Every store adds an asset. `supersedes` names a take this one replaces
     # (see `supersede`), and `made_at` when the content was made, if not
-    # now. Bytes the type already holds raise AlreadyStored, unless storing
+    # now. Bytes the role already holds raise AlreadyStored, unless storing
     # them is an exact repeat (the same traits, the asset current), which
-    # returns that asset.
+    # returns that asset; so do bytes stored with no role again.
     #
-    # The type must be registered (register_type). Provide the source as
-    # exactly one of `source_path` or `bytes`. `filename` is the name of the
-    # file `bytes` came from, if any (an upload's): only a format DataDungeon
-    # doesn't know uses it, to keep that file's extension, as it does
-    # `source_path`'s.
+    # A role must be registered (register_role). With none (nil, or only
+    # tags: `store({"world" => "oz"}, bytes: …)`) the asset has no key, and
+    # is found by its id, hash, tags, links and listings. Provide the source
+    # as exactly one of `source_path` or `bytes`. `filename` is the name of
+    # the file `bytes` came from, if any (an upload's): only a format
+    # DataDungeon doesn't know uses it, to keep that file's extension, as it
+    # does `source_path`'s.
     def store(
-      asset_type : String,
+      role : String?,
       tags : Hash(String, String) = {} of String => String,
       *,
       source_path : String? = nil,
@@ -1088,7 +1119,7 @@ module DataDungeon
       ct = content_type
       m = media || DB.media_of(ct)
       # Reject bad arguments before writing, so a refused store leaves no object.
-      validate_store(asset_type, m, tags, custom, image, audio, video, text)
+      validate_store(role, m, tags, custom, image, audio, video, text)
       if recipe
         recipe.check
         check_wordings(recipe)
@@ -1108,7 +1139,7 @@ module DataDungeon
 
       file_hash = Digest::SHA256.hexdigest(data)
       storage_key = object_key(file_hash, ct, filename || source_path)
-      if held = held_asset(asset_type, file_hash, tags)
+      if held = held_asset(role, file_hash, tags)
         return held
       end
 
@@ -1117,7 +1148,7 @@ module DataDungeon
         store.write(storage_key, data, ct) if wrote
         begin
           store_asset(
-            asset_type: asset_type,
+            role: role,
             media: m,
             content_type: ct,
             file_path: storage_key,
@@ -1144,6 +1175,12 @@ module DataDungeon
       end
 
       find_asset_by_id(id).not_nil!
+    end
+
+    # Store an asset with only tags, no role (see above); or with
+    # `asset_type:`, the role by its name before 0.17.
+    def store(tags : Hash(String, String) = {} of String => String, *, asset_type : String? = nil, **options) : AssetRecord
+      store(asset_type, tags, **options)
     end
 
     # The image_meta values of these fields, by column, checked: an anchor
@@ -1193,14 +1230,14 @@ module DataDungeon
         animation.frame_w, animation.frame_h, animation.columns)
     end
 
-    # The asset of this type already holding these bytes, when storing them
-    # again is an exact repeat (the same traits, the asset current), so a
-    # retry is safe; any other holder raises AlreadyStored.
-    private def held_asset(asset_type : String, file_hash : String, tags : Hash(String, String)) : AssetRecord?
-      held = @db.query_one?("SELECT #{ASSET_COLUMNS} FROM assets a WHERE a.file_hash = ? AND +a.asset_type = ? ORDER BY a.id LIMIT 1",
-        file_hash, asset_type) { |rs| read_asset_record(rs) }
+    # The asset of this role (or of none) already holding these bytes, when
+    # storing them again is an exact repeat (the same traits, the asset
+    # current), so a retry is safe; any other holder raises AlreadyStored.
+    private def held_asset(role : String?, file_hash : String, tags : Hash(String, String)) : AssetRecord?
+      held = @db.query_one?("SELECT #{ASSET_COLUMNS} FROM assets a WHERE a.file_hash = ? AND +a.role = ? ORDER BY a.id LIMIT 1",
+        file_hash, role || "") { |rs| read_asset_record(rs) }
       return nil unless held
-      repeat = !held.retired? && load_tags(held.id) == normalize_tags(asset_type, tags)
+      repeat = !held.retired? && load_tags(held.id) == normalize_tags(role, tags)
       repeat ? held : raise AlreadyStored.new(held.id, held.retired?)
     end
 
@@ -1225,7 +1262,7 @@ module DataDungeon
       own = load_image_meta(id)
       bytes = WebP.encode_webp_bytes(rgba, width, height, quality.to_f32)
       held = find_by_hash(Digest::SHA256.hexdigest(bytes)).map(&.id) # a repeat returns one of these
-      webp = store(rec.asset_type, given.merge(tags),
+      webp = store(rec.role, given.merge(tags),
         bytes: bytes, content_type: "image/webp",
         description: rec.description, custom: custom_traits(id).select { |name| tags[name]?.nil? || tags[name] == given[name]? },
         image: own.try { |meta| ImageMeta.new(usage_class: meta.usage_class, presentation: meta.presentation,
@@ -1256,8 +1293,8 @@ module DataDungeon
       raise ArgumentError.new("An asset can't supersede itself") if new_id == old_id
       new_rec = find_asset_by_id(new_id) || raise ArgumentError.new("No asset #{new_id}")
       old_rec = find_asset_by_id(old_id) || raise ArgumentError.new("No asset #{old_id}")
-      unless new_rec.asset_type == old_rec.asset_type
-        raise ArgumentError.new("Asset #{new_id} is a #{new_rec.asset_type}, #{old_id} a #{old_rec.asset_type}")
+      unless new_rec.role == old_rec.role
+        raise ArgumentError.new("Asset #{new_id}'s role is #{new_rec.role || NO_ROLE}, #{old_id}'s #{old_rec.role || NO_ROLE}")
       end
       write_transaction do |conn|
         now = Time.utc.to_s(TIME_FORMAT)
@@ -1322,19 +1359,19 @@ module DataDungeon
       was_retired
     end
 
-    # Delete a type's retired assets: all, or keeping each key's (in the
-    # type's own index) `keep_last` most recently retired, and only those
-    # retired before `retired_before`. When to prune is the application's
-    # call. Returns how many were deleted.
-    def prune(asset_type : String, keep_last : Int32 = 0, retired_before : Time? = nil) : Int32
+    # Delete a role's retired assets (NO_ROLE: those with none): all, or
+    # keeping each key's (in the role's own index) `keep_last` most recently
+    # retired, and only those retired before `retired_before`. When to prune
+    # is the application's call. Returns how many were deleted.
+    def prune(role : String, keep_last : Int32 = 0, retired_before : Time? = nil) : Int32
       writable!
-      ids = @db.query_all(<<-SQL, asset_type, keep_last, retired_before.try(&.to_s(TIME_FORMAT)), as: Int64)
+      ids = @db.query_all(<<-SQL, stored_role(role), keep_last, retired_before.try(&.to_s(TIME_FORMAT)), as: Int64)
         SELECT id FROM (
           SELECT a.id, a.retired_at,
                  ROW_NUMBER() OVER (PARTITION BY ifnull(k.key, a.id) ORDER BY a.retired_at DESC, a.id DESC) AS rank
           FROM assets a
           LEFT JOIN asset_keys k ON k.asset_id = a.id AND k.index_id = #{OWN_INDEX.sub("?", "?1")}
-          WHERE a.asset_type = ?1 AND a.retired_at IS NOT NULL
+          WHERE a.role = ?1 AND a.retired_at IS NOT NULL
         ) WHERE rank > ?2 AND (?3 IS NULL OR retired_at < ?3)
       SQL
       ids.each { |id| delete_asset(id) }
@@ -1453,15 +1490,15 @@ module DataDungeon
 
     private def replace_tags(conn, rec : AssetRecord, tags : Hash(String, String)) : Nil
       check_tag_names(tags)
-      tags = normalize_tags(rec.asset_type, tags)
+      tags = normalize_tags(rec.role, tags)
       custom = {} of String => String
       conn.query("SELECT tag_key, tag_value FROM asset_tags WHERE asset_id = ? AND custom = 1", rec.id) do |rs|
         rs.each { custom[rs.read(String)] = rs.read(String) }
       end
       conn.exec("DELETE FROM asset_tags WHERE asset_id = ?", rec.id)
       tags.each do |key, value|
-        conn.exec("INSERT INTO asset_tags (asset_id, asset_type, tag_key, tag_value, custom) VALUES (?, ?, ?, ?, ?)",
-          rec.id, rec.asset_type, key, value, custom[key]? == value ? 1 : 0)
+        conn.exec("INSERT INTO asset_tags (asset_id, role, tag_key, tag_value, custom) VALUES (?, ?, ?, ?, ?)",
+          rec.id, rec.role || "", key, value, custom[key]? == value ? 1 : 0)
       end
     end
 
@@ -1470,8 +1507,8 @@ module DataDungeon
     # the backing file still exists (self-heals a stale row to a miss),
     # touches usage, and returns the record. Every current asset with the
     # traits comes from find_pool.
-    def get(asset_type : String, traits : Hash(String, String), touch : Bool = true) : AssetRecord?
-      get(key_for(asset_type, traits), touch)
+    def get(role : String, traits : Hash(String, String), touch : Bool = true) : AssetRecord?
+      get(key_for(role, traits), touch)
     end
 
     # `get` by a key in a type's own index; the key names its type.
@@ -1504,11 +1541,11 @@ module DataDungeon
     # when they need media-specific fields; `.presentation` works directly on
     # any visual medium without narrowing.
     def get_with_meta(
-      asset_type : String,
+      role : String,
       traits : Hash(String, String),
       touch : Bool = true,
     ) : {AssetRecord, AssetMeta?}?
-      get_with_meta(key_for(asset_type, traits), touch)
+      get_with_meta(key_for(role, traits), touch)
     end
 
     # `get_with_meta` by a key in a type's own index.
@@ -1682,10 +1719,10 @@ module DataDungeon
     end
 
     # Assets of a type carrying every one of these tags (and possibly others).
-    def find_assets_by_tags(asset_type : String, filter_tags : Hash(String, String)) : Array(AssetRecord)
-      filter_tags = normalize_tags(asset_type, filter_tags)
+    def find_assets_by_tags(role : String, filter_tags : Hash(String, String)) : Array(AssetRecord)
+      filter_tags = normalize_tags(role, filter_tags)
       return [] of AssetRecord if filter_tags.empty?
-      from, where, args = tag_filter(asset_type, filter_tags) || return [] of AssetRecord
+      from, where, args = tag_filter(role, filter_tags) || return [] of AssetRecord
 
       results = [] of AssetRecord
       @db.query("SELECT #{ASSET_COLUMNS} FROM #{from} WHERE #{where} AND a.retired_at IS NULL ORDER BY a.id", args: args) do |rs|
@@ -1696,26 +1733,37 @@ module DataDungeon
 
     # ── Browse ──
 
-    # Every asset type with how many current assets it has (with
-    # `retired: true`, how many retired ones), by name. Registered types
-    # are listed even with none.
-    def asset_types(retired : Bool = false) : Hash(String, Int32)
+    # Every role with how many current assets it has (with `retired: true`,
+    # how many retired ones), by name. Registered roles are listed even with
+    # none; assets with no role aren't (`count_assets(NO_ROLE)`).
+    def roles(retired : Bool = false) : Hash(String, Int32)
       counts = {} of String => Int32
       @types.each_key { |name| counts[name] = 0 }
-      @db.query("SELECT asset_type, #{retired ? "retired" : "current"} FROM asset_tag_counts " \
-                "WHERE tag_key = '' AND tag_value = ''") do |rs|
+      @db.query("SELECT role, #{retired ? "retired" : "current"} FROM asset_tag_counts " \
+                "WHERE tag_key = '' AND tag_value = '' AND role <> ''") do |rs|
         rs.each { counts[rs.read(String)] = rs.read(Int64).to_i32 }
       end
       counts.to_a.sort_by!(&.[0]).to_h
     end
 
-    # A type's tag names, each with how many of its current assets (or,
-    # with `retired`, as list_assets takes it, others) carry it.
-    def tag_keys(asset_type : String, retired : Bool? = false) : Hash(String, Int32)
+    # `roles` by its name before 0.17.
+    def asset_types(retired : Bool = false) : Hash(String, Int32)
+      roles(retired)
+    end
+
+    # A role as the tables hold it: NO_ROLE is ''.
+    private def stored_role(role : String) : String
+      role == NO_ROLE ? "" : role
+    end
+
+    # A role's tag names (NO_ROLE: of the assets with none), each with how
+    # many of its current assets (or, with `retired`, as list_assets takes
+    # it, others) carry it.
+    def tag_keys(role : String, retired : Bool? = false) : Hash(String, Int32)
       counts = {} of String => Int32
-      @db.query(<<-SQL, asset_type) do |rs|
+      @db.query(<<-SQL, stored_role(role)) do |rs|
         SELECT tag_key, SUM(#{counted(retired)}) FROM asset_tag_counts
-        WHERE asset_type = ? AND tag_key <> '' AND tag_key NOT LIKE '@%'
+        WHERE role = ? AND tag_key <> '' AND tag_key NOT LIKE '@%'
         GROUP BY tag_key HAVING SUM(#{counted(retired)}) > 0 ORDER BY tag_key
       SQL
         rs.each { counts[rs.read(String)] = rs.read(Int64).to_i32 }
@@ -1723,28 +1771,28 @@ module DataDungeon
       counts
     end
 
-    # The values one tag takes across a type's current assets (or, with
+    # The values one tag takes across a role's current assets (or, with
     # `retired`, others), most frequent first, each with how many carry it.
-    def tag_values(asset_type : String, tag_key : String, limit : Int32 = 100,
+    def tag_values(role : String, tag_key : String, limit : Int32 = 100,
                    retired : Bool? = false) : Hash(String, Int32)
       counts = {} of String => Int32
-      @db.query(<<-SQL, asset_type, tag_key, limit) do |rs|
+      @db.query(<<-SQL, stored_role(role), tag_key, limit) do |rs|
         SELECT tag_value, #{counted(retired)} AS n FROM asset_tag_counts
-        WHERE asset_type = ? AND tag_key = ? AND n > 0 ORDER BY n DESC, tag_value LIMIT ?
+        WHERE role = ? AND tag_key = ? AND n > 0 ORDER BY n DESC, tag_value LIMIT ?
       SQL
         rs.each { counts[rs.read(String)] = rs.read(Int64).to_i32 }
       end
       counts
     end
 
-    # How many of a type's current pictures (or, with `retired`, others) are
+    # How many of a role's current pictures (or, with `retired`, others) are
     # seen from each named direction, most first. Each word of a view's name
     # counts (`back-left`, `from-above`), as the `view=` filter takes them.
-    def view_counts(asset_type : String, retired : Bool? = false) : Hash(String, Int32)
+    def view_counts(role : String, retired : Bool? = false) : Hash(String, Int32)
       counts = {} of String => Int32
-      @db.query(<<-SQL, asset_type) do |rs|
+      @db.query(<<-SQL, stored_role(role)) do |rs|
         SELECT tag_value, #{counted(retired)} AS n FROM asset_tag_counts
-        WHERE asset_type = ? AND tag_key = '@view' AND n > 0 ORDER BY n DESC, tag_value
+        WHERE role = ? AND tag_key = '@view' AND n > 0 ORDER BY n DESC, tag_value
       SQL
         rs.each { counts[rs.read(String)] = rs.read(Int64).to_i32 }
       end
@@ -1771,8 +1819,9 @@ module DataDungeon
     end
 
     # A page of current assets (with `retired: true` retired ones, with
-    # `nil` both), newest filed first: of one type or of all, carrying every
-    # one of `tags` (normalized for a registered type), matching every word
+    # `nil` both), newest filed first: of one role, of none (NO_ROLE), or of
+    # all (nil), carrying every one of `tags` (normalized for a registered
+    # role), matching every word
     # of `q`, linked by each relation in `links` to a name (or a pattern:
     # `boardwalk.*`, `boardwalk*`, see `links_to`), with no `unlinked` link,
     # with the file `file_hash` (to follow a recipe's reference), the
@@ -1785,13 +1834,13 @@ module DataDungeon
     # page (it costs a little per asset skipped: about 2 ms for 100,000), or,
     # to walk through them all, pass the last asset's id as `before` for the
     # next page. `count_assets` counts them all.
-    def list_assets(asset_type : String? = nil, tags : Hash(String, String) = {} of String => String, *,
+    def list_assets(role : String? = nil, tags : Hash(String, String) = {} of String => String, *,
                     q : String? = nil, links : Hash(String, String) = {} of String => String,
                     unlinked : String? = nil, limit : Int32 = 50, offset : Int32 = 0,
                     before : Int64? = nil, retired : Bool? = false, image : ImageFilter? = nil,
                     file_hash : String? = nil, description_hash : String? = nil,
                     texts : Hash(String, String) = {} of String => String) : Array(AssetRecord)
-      from, where, args, order = asset_filter(asset_type, tags, q, links, unlinked, retired, image, limit + offset,
+      from, where, args, order = asset_filter(role, tags, q, links, unlinked, retired, image, limit + offset,
         file_hash, description_hash, texts) || return [] of AssetRecord
       if before
         where += " AND #{order} < ?"
@@ -1807,12 +1856,12 @@ module DataDungeon
 
     # How many assets `list_assets` would list with these filters, on every
     # page. It reads every match, so ask only when the total is wanted.
-    def count_assets(asset_type : String? = nil, tags : Hash(String, String) = {} of String => String, *,
+    def count_assets(role : String? = nil, tags : Hash(String, String) = {} of String => String, *,
                      q : String? = nil, links : Hash(String, String) = {} of String => String,
                      unlinked : String? = nil, retired : Bool? = false, image : ImageFilter? = nil,
                      file_hash : String? = nil, description_hash : String? = nil,
                      texts : Hash(String, String) = {} of String => String) : Int64
-      from, where, args, _ = asset_filter(asset_type, tags, q, links, unlinked, retired, image, nil,
+      from, where, args, _ = asset_filter(role, tags, q, links, unlinked, retired, image, nil,
         file_hash, description_hash, texts) || return 0_i64
       uncached("SELECT COUNT(*) FROM #{from} WHERE #{where}", args) { |statement, all| statement.scalar(args: all).as(Int64) }
     end
@@ -1848,12 +1897,13 @@ module DataDungeon
     #   page is full, so its cost grows with how rare the words are together
     #   (about 0.44 us an asset), not with the store: for common words.
     # Counting every match never walks.
-    private def asset_filter(asset_type : String?, tags : Hash(String, String), q : String?,
+    private def asset_filter(role : String?, tags : Hash(String, String), q : String?,
                              links : Hash(String, String), unlinked : String?, retired : Bool?,
                              image : ImageFilter?, reach : Int32?, file_hash : String? = nil,
                              description_hash : String? = nil,
                              texts : Hash(String, String) = {} of String => String) : {String, String, Array(::DB::Any), String}?
-      tags = normalize_tags(asset_type, tags) if asset_type
+      role = role.try { |name| stored_role(name) }
+      tags = normalize_tags(role, tags)
       clauses = [retired_clause(retired)]
       args = [] of ::DB::Any
       from, order, id = "assets a", "a.id", "a.id"
@@ -1880,15 +1930,15 @@ module DataDungeon
           args << "% #{escaped}#{word.prefix ? "%" : " %"}"
         end
       end
-      if asset_type && !tags.empty? && words.empty?
-        tag_from, tag_where, tag_args = tag_filter(asset_type, tags, reach) || return nil
+      if role && !tags.empty? && words.empty?
+        tag_from, tag_where, tag_args = tag_filter(role, tags, reach) || return nil
         from = tag_from
         clauses << tag_where
         args.concat(tag_args)
       else
-        if asset_type
-          clauses << "a.asset_type = ?"
-          args << asset_type
+        if role
+          clauses << "a.role = ?"
+          args << role
         end
         tags.each do |key, value|
           clauses << "EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = #{id} AND t.tag_key = ? AND t.tag_value = ?)"
@@ -2060,13 +2110,13 @@ module DataDungeon
     # opened is kept too, and a registration saved earlier in this
     # transaction counts.
     private def reindex(conn, ids : Array(Int64)) : Nil
-      indexes = query_indexes(conn, "1 = 1", [] of ::DB::Any).group_by(&.asset_type)
+      indexes = query_indexes(conn, "1 = 1", [] of ::DB::Any).group_by(&.role)
       labels = {} of String => Hash(String, String)
       ids.each_slice(500) do |batch|
         types = {} of Int64 => String
         # Placeholders, not the ids: each distinct SQL text stays cached as a
         # prepared statement for the connection's life.
-        conn.query("SELECT id, asset_type FROM assets WHERE id IN (#{Array.new(batch.size, "?").join(", ")})",
+        conn.query("SELECT id, role FROM assets WHERE id IN (#{Array.new(batch.size, "?").join(", ")})",
           args: batch.map(&.as(::DB::Any))) do |rs|
           rs.each { types[rs.read(Int64)] = rs.read(String) }
         end
@@ -2094,7 +2144,7 @@ module DataDungeon
     # An asset's key in an index (TraitKey, over the index's traits).
     private def put_key(conn, index : AssetIndex, asset_id : Int64, tags : Hash(String, String),
                         labels : Hash(String, String)) : Nil
-      conn.exec(<<-SQL, asset_id, index.id, TraitKey.key(index.asset_type, index.traits, tags, labels))
+      conn.exec(<<-SQL, asset_id, index.id, TraitKey.key(index.role, index.traits, tags, labels))
         INSERT INTO asset_keys (asset_id, index_id, key) VALUES (?, ?, ?)
         ON CONFLICT (asset_id, index_id) DO UPDATE SET key = excluded.key
       SQL
@@ -2102,8 +2152,8 @@ module DataDungeon
 
     # A type's labels as the database holds them (none for an unregistered
     # type).
-    private def stored_labels(conn, asset_type : String) : Hash(String, String)
-      conn.query_one?("SELECT labels FROM asset_types WHERE asset_type = ?", asset_type) do |rs|
+    private def stored_labels(conn, role : String) : Hash(String, String)
+      conn.query_one?("SELECT labels FROM roles WHERE role = ?", role) do |rs|
         Hash(String, String).from_json(rs.read(String))
       end || {} of String => String
     end
@@ -2124,16 +2174,16 @@ module DataDungeon
       conn.exec("DELETE FROM asset_search_terms WHERE docs <= 0 AND term <> ''") if by < 0
     end
 
-    private def reindex_type(conn, asset_type : String) : Nil
-      reindex(conn, conn.query_all("SELECT id FROM assets WHERE asset_type = ?", asset_type, as: Int64))
+    private def reindex_type(conn, role : String) : Nil
+      reindex(conn, conn.query_all("SELECT id FROM assets WHERE role = ?", role, as: Int64))
     end
 
     # The type and every tag value, each with its parts, a labelled trait
     # also as keys spell it (`red-hair`), and a picture's named view
     # (`back-left from-above`).
-    private def search_words(tags : Hash(String, String), asset_type : String, labels : Hash(String, String),
+    private def search_words(tags : Hash(String, String), role : String, labels : Hash(String, String),
                              view : String? = nil) : String
-      words = word_and_parts(asset_type)
+      words = word_and_parts(role)
       tags.each do |key, value|
         words.concat(word_and_parts(value))
         labels[key]?.try { |label| words << "#{value}-#{label}" }
@@ -2289,7 +2339,7 @@ module DataDungeon
     # every asset of the type, so a process holding a stale definition fails
     # loudly instead of re-keying every asset.
     def register_type(
-      asset_type : String,
+      role : String,
       *,
       pool_traits : Array(String),
       group_traits : Array(String) = [] of String,
@@ -2305,35 +2355,42 @@ module DataDungeon
       rekey : Bool = false,
     ) : AssetType
       writable!
-      standard!(asset_type)
+      standard!(role)
       scales = scales.transform_values { |values| values.compact_map { |value| TraitKey.normalize(value) } }
       cycles = cycles.transform_values { |values| values.compact_map { |value| TraitKey.normalize(value) } }
-      definition = AssetType.new(asset_type, pool_traits, group_traits, labels, sets, facets,
+      definition = AssetType.new(role, pool_traits, group_traits, labels, sets, facets,
         scales, colors, weights, cycles, match_fields, AssetType.embed_order(embed))
       validate_type(definition)
       changed = [] of Int64
       @object_lock.synchronize do
-        stored = stored_type(asset_type)
+        stored = stored_type(role)
         if stored && stored[0].keyed_differently?(definition) && !rekey
-          raise ArgumentError.new("#{asset_type} is registered differently: pass rekey: true to change it and re-key its assets")
+          raise ArgumentError.new("#{role} is registered differently: pass rekey: true to change it and re-key its assets")
         end
-        unless stored == {definition, TraitKey::SCHEME} && own_index?(asset_type)
+        unless stored == {definition, TraitKey::SCHEME} && own_index?(role)
           write_transaction do |conn|
             save_type(conn, definition)
             changed = rekey(conn, definition)
             # Labels may have changed. This logs every asset of the type too, so
             # a SemanticIndex in another process embeds them again when what's
             # embedded changed; this process's is told below.
-            reindex_type(conn, asset_type)
+            reindex_type(conn, role)
             if stored && stored[0].embedded_differently?(definition)
-              changed = (changed + conn.query_all("SELECT id FROM assets WHERE asset_type = ?", asset_type, as: Int64)).uniq
+              changed = (changed + conn.query_all("SELECT id FROM assets WHERE role = ?", role, as: Int64)).uniq
             end
           end
         end
-        @types[asset_type] = definition
+        @types[role] = definition
       end
       changed.each { |id| @indexer.try(&.enqueue_asset(id)) }
       definition
+    end
+
+    # `register_type` by the name it has since 0.17: a role is what an asset
+    # is for, and its registration says how DataDungeon keys, matches and
+    # embeds the assets of it.
+    def register_role(role : String, **options) : AssetType
+      register_type(role, **options)
     end
 
     # Keep an index on a registered type for this consumer's common lookups:
@@ -2344,34 +2401,34 @@ module DataDungeon
     # names and changes only its own indexes, so open the store with
     # `consumer:`. Registering an index again changes nothing; other traits
     # raise unless `rekey: true`, which re-keys the type's assets in it.
-    def register_index(asset_type : String, name : String, *, traits : Array(String),
+    def register_index(role : String, name : String, *, traits : Array(String),
                        rekey : Bool = false) : AssetIndex
       writable!
       consumer = own_consumer
-      type = registered(asset_type)
+      type = registered(role)
       raise ArgumentError.new("index name #{name.inspect} must be lowercase words joined by '-'") unless name.matches?(LABEL)
       raise ArgumentError.new("#{name}: traits must not be empty") if traits.empty?
       raise ArgumentError.new("#{name}: a trait is listed twice") if traits.uniq.size != traits.size
       unless (unknown = traits.reject { |trait| type.trait?(trait) }).empty?
-        raise ArgumentError.new("#{name}: #{unknown.join(", ")} are not traits of #{asset_type}")
+        raise ArgumentError.new("#{name}: #{unknown.join(", ")} are not traits of #{role}")
       end
       @object_lock.synchronize do
         write_transaction do |conn|
-          where, args = "asset_type = ? AND consumer = ? AND name = ?", [asset_type, consumer, name] of ::DB::Any
+          where, args = "role = ? AND consumer = ? AND name = ?", [role, consumer, name] of ::DB::Any
           if existing = query_indexes(conn, where, args).first?
             next existing if existing.traits == traits
             unless rekey
-              raise ArgumentError.new("#{consumer}'s index #{name} on #{asset_type} is #{existing.traits.join(" ")}: " \
+              raise ArgumentError.new("#{consumer}'s index #{name} on #{role} is #{existing.traits.join(" ")}: " \
                                       "pass rekey: true to change it and re-key its assets")
             end
           end
-          conn.exec(<<-SQL, asset_type, consumer, name, traits.to_json)
-            INSERT INTO asset_indexes (asset_type, consumer, name, traits) VALUES (?, ?, ?, ?)
-            ON CONFLICT (asset_type, consumer, name) DO UPDATE SET traits = excluded.traits
+          conn.exec(<<-SQL, role, consumer, name, traits.to_json)
+            INSERT INTO asset_indexes (role, consumer, name, traits) VALUES (?, ?, ?, ?)
+            ON CONFLICT (role, consumer, name) DO UPDATE SET traits = excluded.traits
           SQL
           index = query_indexes(conn, where, args).first
           conn.exec("DELETE FROM asset_keys WHERE index_id = ?", index.id)
-          ids = conn.query_all("SELECT id FROM assets WHERE asset_type = ?", asset_type, as: Int64)
+          ids = conn.query_all("SELECT id FROM assets WHERE role = ?", role, as: Int64)
           ids.each_slice(500) do |batch|
             tags = tags_batch(conn, batch)
             batch.each { |id| put_key(conn, index, id, tags[id]? || {} of String => String, type.labels) }
@@ -2383,28 +2440,28 @@ module DataDungeon
 
     # Drop one of this consumer's indexes, and its keys. Returns whether
     # there was one.
-    def unregister_index(asset_type : String, name : String) : Bool
+    def unregister_index(role : String, name : String) : Bool
       writable!
       consumer = own_consumer
       write_transaction do |conn|
-        conn.exec("DELETE FROM asset_indexes WHERE asset_type = ? AND consumer = ? AND name = ?",
-          asset_type, consumer, name).rows_affected > 0
+        conn.exec("DELETE FROM asset_indexes WHERE role = ? AND consumer = ? AND name = ?",
+          role, consumer, name).rows_affected > 0
       end
     end
 
     # Every consumer's indexes on a type (not the type's own).
-    def indexes(asset_type : String) : Array(AssetIndex)
-      query_indexes(@db, "asset_type = ? AND consumer <> ''", [asset_type] of ::DB::Any)
+    def indexes(role : String) : Array(AssetIndex)
+      query_indexes(@db, "role = ? AND consumer <> ''", [role] of ::DB::Any)
     end
 
     # Whether a type has its own index.
-    private def own_index?(asset_type : String) : Bool
-      !@db.query_one?("SELECT 1 FROM asset_indexes WHERE asset_type = ? AND consumer = '' AND name = ''",
-        asset_type, as: Int64).nil?
+    private def own_index?(role : String) : Bool
+      !@db.query_one?("SELECT 1 FROM asset_indexes WHERE role = ? AND consumer = '' AND name = ''",
+        role, as: Int64).nil?
     end
 
     private def query_indexes(db, where : String, args : Array(::DB::Any)) : Array(AssetIndex)
-      db.query_all("SELECT id, asset_type, consumer, name, traits FROM asset_indexes WHERE #{where} ORDER BY id",
+      db.query_all("SELECT id, role, consumer, name, traits FROM asset_indexes WHERE #{where} ORDER BY id",
         args: args) do |rs|
         AssetIndex.new(rs.read(Int64), rs.read(String), rs.read(String), rs.read(String),
           Array(String).from_json(rs.read(String)))
@@ -2416,8 +2473,8 @@ module DataDungeon
     end
 
     # The registration of an asset type, or nil when it has none.
-    def registration(asset_type : String) : AssetType?
-      @types[asset_type]?
+    def registration(role : String) : AssetType?
+      @types[role]?
     end
 
     # Read the registrations again, so a long-running process (dd-serve)
@@ -2427,22 +2484,29 @@ module DataDungeon
     # here meanwhile isn't replaced by the rows read before it.
     def refresh_registrations : Nil
       @object_lock.synchronize do
-        rows = @db.query_all("SELECT #{type_columns} FROM asset_types") { |rs| read_type(rs) }
+        rows = @db.query_all("SELECT #{type_columns} FROM roles") { |rs| read_type(rs) }
         @types = rows.to_h { |(type, _)| {type.name, type} }
       end
     end
 
-    # Rename an asset type: its assets, their tags and its registration move
-    # to `to`. If `to` already has assets, these join them, under `to`'s
-    # registration if it has one. A registered type's keys begin with its
+    # `rename_type` by the name it has since 0.17.
+    def rename_role(from : String, to : String) : Int32
+      rename_type(from, to)
+    end
+
+    # Rename a role: its assets, their tags and its registration move to
+    # `to`. If `to` already has assets, these join them, under `to`'s
+    # registration if it has one. A registered role's keys begin with its
     # name, so they're derived again. Returns the number of assets moved.
     # Once nothing of `from` is left, it changes nothing, so an app can keep
     # the call in its start-up (`@pirateship`).
     def rename_type(from : String, to : String) : Int32
       writable!
       return 0 if from == to
+      # '' would move every asset with no role.
+      raise ArgumentError.new("rename_type renames a role, and #{from.inspect} isn't one") if stored_role(from).empty?
       unless to.matches?(TYPE_NAME)
-        raise ArgumentError.new("asset type #{to.inspect} must be lowercase letters and digits, joined by '_' or '-'")
+        raise ArgumentError.new("role #{to.inspect} must be lowercase letters and digits, joined by '_' or '-'")
       end
       standard!(to)
       moved = [] of Int64
@@ -2450,16 +2514,16 @@ module DataDungeon
       @object_lock.synchronize do
         target = @types[to]? || @types[from]?.try { |type| type.renamed(to) }
         write_transaction do |conn|
-          moved = conn.query_all("SELECT id FROM assets WHERE asset_type = ?", from, as: Int64)
-          next if moved.empty? && %w[asset_types asset_indexes asset_tags].none? { |table|
-                    conn.query_one?("SELECT 1 FROM #{table} WHERE asset_type = ? LIMIT 1", from, as: Int64)
+          moved = conn.query_all("SELECT id FROM assets WHERE role = ?", from, as: Int64)
+          next if moved.empty? && %w[roles asset_indexes asset_tags].none? { |table|
+                    conn.query_one?("SELECT 1 FROM #{table} WHERE role = ? LIMIT 1", from, as: Int64)
                   }
-          conn.exec("UPDATE assets SET asset_type = ? WHERE asset_type = ?", to, from)
-          conn.exec("UPDATE asset_tags SET asset_type = ? WHERE asset_type = ?", to, from)
-          conn.exec("DELETE FROM asset_types WHERE asset_type = ?", from)
+          conn.exec("UPDATE assets SET role = ? WHERE role = ?", to, from)
+          conn.exec("UPDATE asset_tags SET role = ? WHERE role = ?", to, from)
+          conn.exec("DELETE FROM roles WHERE role = ?", from)
           # Indexes move too, except where `to` has one of the same consumer and name.
-          conn.exec("UPDATE OR IGNORE asset_indexes SET asset_type = ? WHERE asset_type = ?", to, from)
-          conn.exec("DELETE FROM asset_indexes WHERE asset_type = ?", from)
+          conn.exec("UPDATE OR IGNORE asset_indexes SET role = ? WHERE role = ?", to, from)
+          conn.exec("DELETE FROM asset_indexes WHERE role = ?", from)
           if target
             save_type(conn, target)
             rekeyed = rekey(conn, target)
@@ -2479,26 +2543,26 @@ module DataDungeon
     # the same, but a type registered under the new name first gets its keys
     # right. Raises if an asset already has a tag named `to`. Returns the
     # number of assets whose tag was renamed.
-    def rename_tag(asset_type : String, from : String, to : String) : Int32
+    def rename_tag(role : String, from : String, to : String) : Int32
       writable!
       return 0 if from == to
       check_tag_names({to => ""})
       renamed = [] of Int64
       rekeyed = [] of Int64
       @object_lock.synchronize do
-        type = @types[asset_type]?
+        type = @types[role]?
         updated = type.try(&.with_tag_renamed(from, to))
         updated.try { |definition| validate_type(definition) }
         write_transaction do |conn|
-          clashes = conn.scalar(<<-SQL, asset_type, from, to).as(Int64)
+          clashes = conn.scalar(<<-SQL, role, from, to).as(Int64)
             SELECT COUNT(*) FROM asset_tags a JOIN asset_tags b ON b.asset_id = a.asset_id
-            WHERE a.asset_type = ? AND a.tag_key = ? AND b.tag_key = ?
+            WHERE a.role = ? AND a.tag_key = ? AND b.tag_key = ?
           SQL
-          raise ArgumentError.new("#{clashes} #{asset_type} assets already have a #{to} tag") if clashes > 0
-          renamed = conn.query_all("SELECT asset_id FROM asset_tags WHERE asset_type = ? AND tag_key = ?",
-            asset_type, from, as: Int64)
-          conn.exec("UPDATE asset_tags SET tag_key = ? WHERE asset_type = ? AND tag_key = ?", to, asset_type, from)
-          query_indexes(conn, "asset_type = ?", [asset_type] of ::DB::Any).each do |index|
+          raise ArgumentError.new("#{clashes} #{role} assets already have a #{to} tag") if clashes > 0
+          renamed = conn.query_all("SELECT asset_id FROM asset_tags WHERE role = ? AND tag_key = ?",
+            role, from, as: Int64)
+          conn.exec("UPDATE asset_tags SET tag_key = ? WHERE role = ? AND tag_key = ?", to, role, from)
+          query_indexes(conn, "role = ?", [role] of ::DB::Any).each do |index|
             next unless index.traits.includes?(from)
             conn.exec("UPDATE asset_indexes SET traits = ? WHERE id = ?",
               index.traits.map { |trait| trait == from ? to : trait }.to_json, index.id)
@@ -2509,7 +2573,7 @@ module DataDungeon
             reindex(conn, rekeyed)
           end
         end
-        @types[asset_type] = updated if updated
+        @types[role] = updated if updated
       end
       (renamed + rekeyed).uniq!.each { |id| @indexer.try(&.enqueue_asset(id)) }
       renamed.size
@@ -2518,23 +2582,24 @@ module DataDungeon
     # The key a registered type's own index gives these traits. Traits left
     # out are absent (an empty segment); names that aren't the type's traits
     # raise.
-    def key_for(asset_type : String, traits : Hash(String, String)) : String
-      type = registered(asset_type)
+    def key_for(role : String, traits : Hash(String, String)) : String
+      type = registered(role)
       type.key(query_traits(type, traits))
     end
 
     # The key prefix shared by assets whose first `size` traits (by default,
     # the group traits) equal these. Later traits are ignored.
-    def group_key_for(asset_type : String, traits : Hash(String, String), size : Int32? = nil) : String
-      type = registered(asset_type)
+    def group_key_for(role : String, traits : Hash(String, String), size : Int32? = nil) : String
+      type = registered(role)
       type.prefix(query_traits(type, traits), leading_size(type, size))
     end
 
-    # Trait values normalized as a registered type stores them (blank trait
-    # values dropped); other tags, and any tags of an unregistered type (one
-    # stored before 0.12 required registering), as given.
-    def normalize_tags(asset_type : String, tags : Hash(String, String)) : Hash(String, String)
-      (type = @types[asset_type]?) ? normalize_traits(type, tags) : tags
+    # Trait values normalized as a registered role stores them (blank trait
+    # values dropped); other tags, and the tags of an asset with no role (nil)
+    # or of an unregistered type (one stored before 0.12 required
+    # registering), as given.
+    def normalize_tags(role : String?, tags : Hash(String, String)) : Hash(String, String)
+      (type = role.try { |name| @types[name]? }) ? normalize_traits(type, tags) : tags
     end
 
     # The current assets whose traits all equal these. Traits named in
@@ -2547,15 +2612,15 @@ module DataDungeon
     # checked against each candidate's tags, so it's fastest when the custom
     # traits come late in the type's order.
     def find_pool(
-      asset_type : String,
+      role : String,
       traits : Hash(String, String),
       custom : Array(String) = [] of String,
     ) : Array(AssetRecord)
-      type = registered(asset_type)
+      type = registered(role)
       values = query_traits(type, traits)
       return find_pool(type.key(values)) if custom.empty?
       unless (unknown = custom - type.pool_traits).empty?
-        raise ArgumentError.new("#{unknown.join(", ")} are not traits of #{asset_type}")
+        raise ArgumentError.new("#{unknown.join(", ")} are not traits of #{role}")
       end
 
       lead = custom.min_of { |trait| type.pool_traits.index!(trait) }
@@ -2582,8 +2647,8 @@ module DataDungeon
 
     # Every asset whose first `size` traits (by default, the group traits)
     # equal these: one key-prefix range lookup. Later traits are ignored.
-    def find_group(asset_type : String, traits : Hash(String, String), size : Int32? = nil) : Array(AssetRecord)
-      type = registered(asset_type)
+    def find_group(role : String, traits : Hash(String, String), size : Int32? = nil) : Array(AssetRecord)
+      type = registered(role)
       size = leading_size(type, size)
       values = query_traits(type, traits)
       return find_pool(type.key(values)) if size == type.pool_traits.size
@@ -2605,14 +2670,14 @@ module DataDungeon
     # the rest of the group, for ranking or as a fallback. A type without
     # group traits has an empty `group`.
     def find(
-      asset_type : String,
+      role : String,
       traits : Hash(String, String),
       custom : Array(String) = [] of String,
     ) : Matches
-      pool = find_pool(asset_type, traits, custom)
-      return Matches.new(pool, [] of AssetRecord) if registered(asset_type).group_traits.empty?
+      pool = find_pool(role, traits, custom)
+      return Matches.new(pool, [] of AssetRecord) if registered(role).group_traits.empty?
       in_pool = pool.map(&.id).to_set
-      Matches.new(pool, find_group(asset_type, traits).reject { |rec| in_pool.includes?(rec.id) })
+      Matches.new(pool, find_group(role, traits).reject { |rec| in_pool.includes?(rec.id) })
     end
 
     # A clause (alias `a`) for the assets with this key in their type's own
@@ -2620,8 +2685,8 @@ module DataDungeon
     # asset_keys, from `prefix` up to, not including, the prefix with its
     # final separator raised by one ('.' to '/').
     # :nodoc:
-    def key_clause(asset_type : String, key : String, *, prefix : Bool = false) : {String, Array(::DB::Any)}
-      args = [asset_type] of ::DB::Any
+    def key_clause(role : String, key : String, *, prefix : Bool = false) : {String, Array(::DB::Any)}
+      args = [role] of ::DB::Any
       range = if prefix
                 args << key << key.rchop + TraitKey::SEPARATOR.succ
                 "k.key >= ? AND k.key < ?"
@@ -2654,11 +2719,11 @@ module DataDungeon
 
     # How often each custom value of a trait occurs among assets of a type,
     # most frequent first: candidates for becoming standard choices.
-    def custom_values(asset_type : String, trait : String) : Hash(String, Int32)
+    def custom_values(role : String, trait : String) : Hash(String, Int32)
       counts = {} of String => Int32
-      @db.query(<<-SQL, asset_type, trait) do |rs|
+      @db.query(<<-SQL, role, trait) do |rs|
         SELECT tag_value, COUNT(*) FROM asset_tags
-        WHERE asset_type = ? AND tag_key = ? AND custom = 1
+        WHERE role = ? AND tag_key = ? AND custom = 1
         GROUP BY tag_value ORDER BY COUNT(*) DESC, tag_value
       SQL
         rs.each { counts[rs.read(String)] = rs.read(Int64).to_i32 }
@@ -2677,38 +2742,38 @@ module DataDungeon
     # Treat a custom value as a standard choice from now on. Keys include
     # custom values like any other, so no key changes. Returns the number of
     # tags updated.
-    def promote(asset_type : String, trait : String, value : String) : Int64
+    def promote(role : String, trait : String, value : String) : Int64
       writable!
-      if type = @types[asset_type]?
+      if type = @types[role]?
         value = normalize_traits(type, {trait => value})[trait]? || value
       end
-      @db.exec(<<-SQL, asset_type, trait, value).rows_affected
+      @db.exec(<<-SQL, role, trait, value).rows_affected
         UPDATE asset_tags SET custom = 0
-        WHERE asset_type = ? AND tag_key = ? AND tag_value = ? AND custom = 1
+        WHERE role = ? AND tag_key = ? AND tag_value = ? AND custom = 1
       SQL
     end
 
     # A type's registration, also when another process registered it since
     # this one opened; raises for a type that has none.
-    private def registered(asset_type : String) : AssetType
-      @types[asset_type]? || stored_type(asset_type).try { |(type, _)| @types[asset_type] = type } ||
-        raise ArgumentError.new("#{asset_type} is not a registered asset type (see register_type)")
+    private def registered(role : String) : AssetType
+      @types[role]? || stored_type(role).try { |(type, _)| @types[role] = type } ||
+        raise ArgumentError.new("#{role} is not a registered role (see register_role)")
     end
 
     # Since 0.16 a type is one of DataDungeon's (STANDARD_TYPES), so another
     # app can tell what an asset is; an app tells its own kinds apart with
     # the `subtype` tag (Thomas, 2026-10-19).
-    private def standard!(asset_type : String) : Nil
-      return if DB.standard_type?(asset_type)
-      raise ArgumentError.new("#{asset_type} isn't one of DataDungeon's asset types (DB::STANDARD_TYPES, GET /vocabulary): " \
+    private def standard!(role : String) : Nil
+      return if DB.standard_type?(role)
+      raise ArgumentError.new("#{role} isn't one of DataDungeon's roles (DB::STANDARD_ROLES, GET /vocabulary): " \
                               "use the one that says what it is, and tell your own kinds apart with the subtype tag; " \
-                              "rename_type moves what's stored under another name")
+                              "rename_role moves what's stored under another name")
     end
 
     private def validate_type(type : AssetType) : Nil
       name = type.name
       unless name.matches?(TYPE_NAME)
-        raise ArgumentError.new("asset type #{name.inspect} must be lowercase letters and digits, joined by '_' or '-'")
+        raise ArgumentError.new("role #{name.inspect} must be lowercase letters and digits, joined by '_' or '-'")
       end
       raise ArgumentError.new("#{name}: pool_traits must not be empty") if type.pool_traits.empty?
       (type.pool_traits + type.group_traits).each do |trait|
@@ -2805,11 +2870,11 @@ module DataDungeon
     private def save_type(conn, type : AssetType) : Nil
       conn.exec(
         <<-SQL,
-        INSERT INTO asset_types
-        (asset_type, pool_traits, group_traits, labels, sets, facets, key_scheme, scales, colors, weights,
+        INSERT INTO roles
+        (role, pool_traits, group_traits, labels, sets, facets, key_scheme, scales, colors, weights,
          cycles, match_fields, embed)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(asset_type) DO UPDATE SET pool_traits = excluded.pool_traits,
+        ON CONFLICT(role) DO UPDATE SET pool_traits = excluded.pool_traits,
           group_traits = excluded.group_traits, labels = excluded.labels,
           sets = excluded.sets, facets = excluded.facets, key_scheme = excluded.key_scheme,
           scales = excluded.scales, colors = excluded.colors, weights = excluded.weights,
@@ -2821,10 +2886,10 @@ module DataDungeon
       )
     end
 
-    private def stored_type(asset_type : String) : {AssetType, Int32}?
+    private def stored_type(role : String) : {AssetType, Int32}?
       @db.query_one?(
-        "SELECT #{type_columns} FROM asset_types WHERE asset_type = ?",
-        asset_type
+        "SELECT #{type_columns} FROM roles WHERE role = ?",
+        role
       ) { |rs| read_type(rs) }
     end
 
@@ -2847,15 +2912,15 @@ module DataDungeon
     end
 
     private def type_columns : String
-      "asset_type, pool_traits, group_traits, labels, sets, facets, key_scheme, scales, colors, weights, cycles, " \
-      "match_fields, #{@embed_kept ? "embed" : "'[]'"}"
+      "role, pool_traits, group_traits, labels, sets, facets, key_scheme, scales, colors, weights, cycles, " \
+      "match_fields, embed"
     end
 
     # Registrations made with an older key encoding, or lacking their own
     # index, are re-keyed on open.
     private def load_types : Nil
       rows = @db.query_all(
-        "SELECT #{type_columns} FROM asset_types"
+        "SELECT #{type_columns} FROM roles"
       ) { |rs| read_type(rs) }
       rows.each do |type, scheme|
         @types[type.name] = type
@@ -2863,7 +2928,7 @@ module DataDungeon
           raise ReadOnlyError.new("#{type.name}'s keys need re-keying: open the database read-write once first") if @read_only
           write_transaction do |conn|
             reindex(conn, rekey(conn, type))
-            conn.exec("UPDATE asset_types SET key_scheme = ? WHERE asset_type = ?", TraitKey::SCHEME, type.name)
+            conn.exec("UPDATE roles SET key_scheme = ? WHERE role = ?", TraitKey::SCHEME, type.name)
           end
         end
       end
@@ -2873,12 +2938,12 @@ module DataDungeon
     # or changed to the registration's order) from its tags, normalizing the
     # stored trait values on the way. Returns the assets whose tags changed.
     private def rekey(conn, type : AssetType) : Array(Int64)
-      ids = conn.query_all("SELECT id FROM assets WHERE asset_type = ? ORDER BY id", type.name, as: Int64)
+      ids = conn.query_all("SELECT id FROM assets WHERE role = ? ORDER BY id", type.name, as: Int64)
       conn.exec(<<-SQL, type.name, type.pool_traits.to_json)
-        INSERT INTO asset_indexes (asset_type, consumer, name, traits) VALUES (?, '', '', ?)
-        ON CONFLICT (asset_type, consumer, name) DO UPDATE SET traits = excluded.traits
+        INSERT INTO asset_indexes (role, consumer, name, traits) VALUES (?, '', '', ?)
+        ON CONFLICT (role, consumer, name) DO UPDATE SET traits = excluded.traits
       SQL
-      index = query_indexes(conn, "asset_type = ? AND consumer = '' AND name = ''", [type.name] of ::DB::Any).first
+      index = query_indexes(conn, "role = ? AND consumer = '' AND name = ''", [type.name] of ::DB::Any).first
       conn.exec("DELETE FROM asset_keys WHERE index_id = ?", index.id)
       changed = [] of Int64
       ids.each_slice(500) do |batch|
@@ -3241,17 +3306,17 @@ module DataDungeon
 
     # Measure the stored pictures DataDungeon hasn't read yet (stored before
     # it measured them, or through store_asset), or with `all` every one,
-    # of one type or all. Each object is read from storage: for a bucket, a
+    # of one role (NO_ROLE: of none) or all. Each object is read from storage: for a bucket, a
     # download. A file outside the store, or an object gone, is left as it
     # is. Returns how many were read.
-    def measure_images(asset_type : String? = nil, all : Bool = false) : Int32
+    def measure_images(role : String? = nil, all : Bool = false) : Int32
       writable!
       where = "a.media = 'image' AND a.content_type LIKE 'image/%' AND a.file_path NOT LIKE '/%'"
       where += " AND im.measured IS NOT 1" unless all
       args = [] of ::DB::Any
-      if asset_type
-        where += " AND a.asset_type = ?"
-        args << asset_type
+      if role
+        where += " AND a.role = ?"
+        args << stored_role(role)
       end
       ids = @db.query_all("SELECT a.id FROM assets a LEFT JOIN image_meta im ON im.asset_id = a.id WHERE #{where} ORDER BY a.id",
         args: args, as: Int64)
@@ -3355,28 +3420,28 @@ module DataDungeon
 
     # ── Pool helpers ──
 
-    def count_pool_assets(asset_type : String, filter_tags : Hash(String, String)) : Int32
-      filter_tags = normalize_tags(asset_type, filter_tags)
-      return @db.scalar("SELECT COUNT(*) FROM assets WHERE asset_type = ? AND retired_at IS NULL", asset_type).as(Int64).to_i32 if filter_tags.empty?
-      from, where, args = tag_filter(asset_type, filter_tags) || return 0
+    def count_pool_assets(role : String, filter_tags : Hash(String, String)) : Int32
+      filter_tags = normalize_tags(role, filter_tags)
+      return @db.scalar("SELECT COUNT(*) FROM assets WHERE role = ? AND retired_at IS NULL", role).as(Int64).to_i32 if filter_tags.empty?
+      from, where, args = tag_filter(role, filter_tags) || return 0
 
       @db.scalar("SELECT COUNT(*) FROM #{from} WHERE #{where} AND a.retired_at IS NULL", args: args).as(Int64).to_i32
     end
 
-    def random_pool_text(asset_type : String, filter_tags : Hash(String, String)) : String?
-      filter_tags = normalize_tags(asset_type, filter_tags)
+    def random_pool_text(role : String, filter_tags : Hash(String, String)) : String?
+      filter_tags = normalize_tags(role, filter_tags)
       if filter_tags.empty?
         return @db.query_one?(
           <<-SQL,
             SELECT tm.content FROM assets a
             JOIN text_meta tm ON tm.asset_id = a.id
-            WHERE a.asset_type = ? AND a.retired_at IS NULL
+            WHERE a.role = ? AND a.retired_at IS NULL
             ORDER BY RANDOM() LIMIT 1
           SQL
-          asset_type
+          role
         ) { |rs| rs.read(String) }
       end
-      from, where, args = tag_filter(asset_type, filter_tags) || return nil
+      from, where, args = tag_filter(role, filter_tags) || return nil
 
       @db.query_one?(
         "SELECT tm.content FROM #{from} JOIN text_meta tm ON tm.asset_id = a.id WHERE #{where} AND a.retired_at IS NULL ORDER BY RANDOM() LIMIT 1",
@@ -3409,19 +3474,19 @@ module DataDungeon
     # less: tags common together fill a page soon. A long prefix of common
     # values (`rating pg`) can hold more than one rare tag does, so ranges
     # are counted too, capped so counting stays cheap.
-    private def tag_filter(asset_type : String, filter : Hash(String, String),
+    private def tag_filter(role : String, filter : Hash(String, String),
                            reach : Int32? = nil) : {String, String, Array(::DB::Any)}?
-      total = tag_count(asset_type, "", "")
-      counts = filter.to_h { |key, value| {key, tag_count(asset_type, key, value)} }
+      total = tag_count(role, "", "")
+      counts = filter.to_h { |key, value| {key, tag_count(role, key, value)} }
       return nil if counts.empty? || counts.values.any?(&.zero?) # some tag is on no asset
 
-      starts = filter_starts(asset_type, filter, counts)
+      starts = filter_starts(role, filter, counts)
       sizes = starts.map { |start| start_size(start, counts, total) }
       start, size = starts.zip(sizes).min_by(&.[1])
       if reach
         share = counts.values.product(1.0) { |count| count / total } # taking the tags as independent
         if reach / share * TAG_WALK_COST < size * START_COST
-          start = Start.new("assets a", "a.asset_type = ?", [asset_type] of ::DB::Any, "a.id", [] of String)
+          start = Start.new("assets a", "a.role = ?", [role] of ::DB::Any, "a.id", [] of String)
         end
       end
 
@@ -3444,21 +3509,21 @@ module DataDungeon
 
     # How many of a type's assets, current and retired, carry this tag (the
     # empty tag: how many the type has).
-    private def tag_count(asset_type : String, key : String, value : String) : Int64
-      @db.query_one?("SELECT current + retired FROM asset_tag_counts WHERE asset_type = ? AND tag_key = ? AND tag_value = ?",
-        asset_type, key, value, as: Int64) || 0_i64
+    private def tag_count(role : String, key : String, value : String) : Int64
+      @db.query_one?("SELECT current + retired FROM asset_tag_counts WHERE role = ? AND tag_key = ? AND tag_value = ?",
+        role, key, value, as: Int64) || 0_i64
     end
 
-    private def filter_starts(asset_type : String, filter : Hash(String, String), counts : Hash(String, Int64)) : Array(Start)
+    private def filter_starts(role : String, filter : Hash(String, String), counts : Hash(String, Int64)) : Array(Start)
       starts = [] of Start
-      if type = @types[asset_type]?
-        query_indexes(@db, "asset_type = ?", [asset_type] of ::DB::Any).each do |index|
+      if type = @types[role]?
+        query_indexes(@db, "role = ?", [role] of ::DB::Any).each do |index|
           key_start(type, index, filter).try { |start| starts << start }
         end
       end
       filter.each do |key, value|
-        starts << Start.new("asset_tags x", "x.asset_type = ? AND x.tag_key = ? AND x.tag_value = ?",
-          [asset_type, key, value] of ::DB::Any, "x.asset_id", [key], counts[key])
+        starts << Start.new("asset_tags x", "x.role = ? AND x.tag_key = ? AND x.tag_value = ?",
+          [role, key, value] of ::DB::Any, "x.asset_id", [key], counts[key])
       end
       starts
     end
@@ -3602,7 +3667,7 @@ module DataDungeon
     private def read_asset_record(rs) : AssetRecord
       AssetRecord.new(
         id: rs.read(Int64),
-        asset_type: rs.read(String),
+        role: rs.read(String).presence,
         media: rs.read(String),
         content_type: rs.read(String),
         file_path: rs.read(String),

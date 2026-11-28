@@ -16,13 +16,17 @@ module DataDungeon
   # Writes need `write_token`; with none, there are no writes. The write
   # token reads too. A read-only DB refuses writes whatever the token.
   #
-  #     GET    /types                      types, counts (current and retired), registrations
+  # An asset's role (`role` in JSON, null for none; `asset_type` too, as
+  # before 0.17, "" for none) is what was its type: `type=` and `type`
+  # still take one. `none` names the assets with no role.
+  #
+  #     GET    /types                      roles, counts (current and retired), registrations
   #                                          and every consumer's indexes
-  #     GET    /types/:type/tags           tag names and how many assets carry each
-  #     GET    /types/:type/tags/:key      a tag's values, most frequent first (?limit=)
-  #     GET    /types/:type/views          how many pictures are seen from each named direction
+  #     GET    /types/:role/tags           tag names and how many assets carry each
+  #     GET    /types/:role/tags/:key      a tag's values, most frequent first (?limit=)
+  #     GET    /types/:role/views          how many pictures are seen from each named direction
   #     GET    /assets                     a page of assets with their tags, newest first:
-  #                                          ?type= &q= (whole words, catt* for a start)
+  #                                          ?role= &q= (whole words, catt* for a start)
   #                                          &tag.<key>= &link.<rel>=<name> (or <name>.*
   #                                          for it and the names under it, <start>*)
   #                                          &unlinked=<rel> &file_hash=<sha-256>
@@ -54,18 +58,19 @@ module DataDungeon
   #                                          for clearing a shared bucket
   #     GET    /vocabulary                 the shared tags and their values, with their titles
   #                                          (DB#vocabulary), each rating with DataDungeon's
-  #                                          words for it; DataDungeon's asset types
-  #                                          (DB::STANDARD_TYPES); and the shared tracks
+  #                                          words for it; DataDungeon's roles
+  #                                          (DB::STANDARD_ROLES; types too, as before 0.17);
+  #                                          and the shared tracks
   #                                          (DB::STANDARD_TRACKS)
-  #     GET    /types/:type/matches        best matches, given a matcher (MatchIndex):
+  #     GET    /types/:role/matches        best matches, given a matcher (MatchIndex):
   #                                          ?trait.<k>=<v> &field.<f>=<v> (view=back-left,
   #                                          dominant-color=#aa3311) &require=a,b &weight.<k>=<n> &limit=
   #     GET    /assets/:id/similar         the assets closest to this one: ?require= &weight.<k>= &limit=
   #     GET    /search                     assets by meaning, given a searcher (SemanticIndex), best
-  #                                          first with their scores: ?q= &type= &media= &tag.<k>=
-  #                                          &key= &key_prefix= &facet= (one facet of type) &limit=
+  #                                          first with their scores: ?q= &role= &media= &tag.<k>=
+  #                                          &key= &key_prefix= &facet= (one facet of role) &limit=
   #                                          &min_score=; or one query per facet, &facet.<name>=<q>
-  #                                          with type: each asset scores its weakest
+  #                                          with role: each asset scores its weakest
   #     GET    /search/status              the store's embedding model, and how many texts wait
   #                                          to be embedded or failed
   #
@@ -73,12 +78,12 @@ module DataDungeon
   #                                          (its Content-Type the asset's; its file name gives
   #                                          a format DataDungeon doesn't know its extension)
   #                                          and asset, JSON
-  #                                          {type, tags, custom, description, permanent,
-  #                                          made_at, supersedes, image}; stored as not generated,
+  #                                          {role (none without), tags, custom, description,
+  #                                          permanent, made_at, supersedes, image}; stored as not generated,
   #                                          with no recipe; image as PATCH takes it, plus how
   #                                          to store the file ({compression: "normalize",
   #                                          target_format: "tiff"} for 8-bit 64x64 tiles); 409
-  #                                          with asset_id when its type already holds the bytes;
+  #                                          with asset_id when its role already holds the bytes;
   #                                          413 for a file over max_upload (256 MiB)
   #     POST   /assets/:id/webp            {tags, quality}: a picture's WebP as an asset of its
   #                                          own, its tags with these over them, linked
@@ -93,12 +98,12 @@ module DataDungeon
   #     DELETE /assets/:id/links           ?rel= &to= or &name=: unlink
   #     POST   /assets/:id/retire          retire: hidden, kept, reversible
   #     POST   /assets/:id/reinstate       reinstate
-  #     POST   /maintenance/prune          {type, keep_last, retired_before}: delete retired assets
-  #     POST   /maintenance/measure        {type, all}: measure_images
+  #     POST   /maintenance/prune          {role, keep_last, retired_before}: delete retired assets
+  #     POST   /maintenance/measure        {role, all}: measure_images
   #     PUT    /assets/:id/keyframes       [{at_ms, held, view, light, anchor_x, anchor_y}]:
   #                                          set_keyframes (view and light readably)
   #     PUT    /assets/:id/tracks/:name    {tool, cues}: set_track, replacing the track
-  #     POST   /types/:type/promote        {trait, value}: promote
+  #     POST   /types/:role/promote        {trait, value}: promote
   #     POST   /maintenance/vacuum         {delete_missing_rows, delete_orphan_objects}
   class API
     include HTTP::Handler
@@ -137,8 +142,8 @@ module DataDungeon
     private def route(context, method : String, parts : Array(String)) : Nil
       id = parts[1]?.try(&.to_i64?)
       if method == "GET" && parts == ["types"]
-        retired = @db.asset_types(retired: true)
-        respond(context, @db.asset_types.map { |name, count|
+        retired = @db.roles(retired: true)
+        respond(context, @db.roles.map { |name, count|
           {name: name, count: count, retired: retired[name]? || 0, registration: @db.registration(name),
            indexes: @db.indexes(name)}
         })
@@ -172,7 +177,7 @@ module DataDungeon
       elsif method == "GET" && parts == ["objects"]
         respond(context, {objects: @db.object_keys})
       elsif method == "GET" && parts == ["vocabulary"]
-        respond(context, {tags: @db.vocabulary, types: DB::STANDARD_TYPES, tracks: DB::STANDARD_TRACKS})
+        respond(context, {tags: @db.vocabulary, roles: DB::STANDARD_ROLES, types: DB::STANDARD_TYPES, tracks: DB::STANDARD_TRACKS})
       elsif parts.size == 2 && parts[0] == "assets" && id
         case method
         when "GET"    then show(context, id)
@@ -228,11 +233,12 @@ module DataDungeon
       elsif method == "POST" && parts == ["maintenance", "prune"]
         body = JSON.parse(context.request.body.try(&.gets_to_end) || "{}")
         before = body["retired_before"]?.try { |date| time(date) }
-        respond(context, {pruned: @db.prune(body["type"].as_s, keep_last: body["keep_last"]?.try(&.as_i) || 0,
+        role = role_field(body) || raise ArgumentError.new("role is required: whose retired assets to delete (none for those with no role)")
+        respond(context, {pruned: @db.prune(role, keep_last: body["keep_last"]?.try(&.as_i) || 0,
           retired_before: before)})
       elsif method == "POST" && parts == ["maintenance", "measure"]
         body = JSON.parse(context.request.body.try(&.gets_to_end) || "{}")
-        respond(context, {measured: @db.measure_images(body["type"]?.try(&.as_s), all: body["all"]?.try(&.as_bool) || false)})
+        respond(context, {measured: @db.measure_images(role_field(body), all: body["all"]?.try(&.as_bool) || false)})
       elsif method == "POST" && parts == ["maintenance", "vacuum"]
         body = JSON.parse(context.request.body.try(&.gets_to_end) || "{}")
         respond(context, @db.vacuum(delete_missing_rows: body["delete_missing_rows"]?.try(&.as_bool) || false,
@@ -245,17 +251,17 @@ module DataDungeon
     private def search(context) : Nil
       searcher = @searcher || return error(context, 404, "Search isn't enabled on this server")
       params = context.request.query_params
-      type, query, facets = params["type"]?, params["q"]?, prefixed(params, "facet.")
+      type, query, facets = role_param(params), params["q"]?, prefixed(params, "facet.")
       limit = page_param(context, "limit", 10, max: 100)
       min_score = params["min_score"]?.try { |score| score.to_f64? || raise ArgumentError.new("min_score must be a number") }
       tags, media, key, key_prefix = prefixed(params, "tag."), params["media"]?, params["key"]?, params["key_prefix"]?
       hits = if facets.empty?
                query = query.presence || raise ArgumentError.new("q is required: what to search for")
-               searcher.search(query, limit: limit, min_score: min_score, asset_type: type, media: media, tags: tags,
+               searcher.search(query, limit: limit, min_score: min_score, role: type, media: media, tags: tags,
                  key: key, key_prefix: key_prefix, facet: params["facet"]?)
              else
                raise ArgumentError.new("give q or facet.<name>, not both") if query
-               type || raise ArgumentError.new("a search by facets needs type")
+               type || raise ArgumentError.new("a search by facets needs role")
                searcher.search_facets(facets, type, limit: limit, min_score: min_score, media: media, tags: tags,
                  key: key, key_prefix: key_prefix)
              end
@@ -277,7 +283,7 @@ module DataDungeon
     # match.
     private def list(context) : Nil
       params = context.request.query_params
-      type, q, unlinked = params["type"]?, params["q"]?, params["unlinked"]?
+      type, q, unlinked = role_param(params), params["q"]?, params["unlinked"]?
       tags, links, texts = prefixed(params, "tag."), prefixed(params, "link."), prefixed(params, "text.")
       file_hash, description_hash = params["file_hash"]?, params["description_hash"]?
       limit = page_param(context, "limit", PAGE)
@@ -404,9 +410,9 @@ module DataDungeon
         end
       end
       file = bytes || raise ArgumentError.new("an upload has a file part: the asset's bytes")
-      asset = fields || raise ArgumentError.new("an upload has an asset part: JSON with its type and tags")
+      asset = fields || raise ArgumentError.new("an upload has an asset part: JSON with its role and tags")
       given_type = content_type.presence || raise ArgumentError.new("the file part's Content-Type is the asset's, and it has none")
-      rec = @db.store(asset["type"].as_s, asset["tags"]?.try(&.as_h.transform_values(&.as_s)) || {} of String => String,
+      rec = @db.store(role_field(asset), asset["tags"]?.try(&.as_h.transform_values(&.as_s)) || {} of String => String,
         bytes: file, filename: filename, content_type: given_type, description: asset["description"]?.try(&.as_s),
         custom: asset["custom"]?.try(&.as_a.map(&.as_s)) || [] of String, permanent: asset["permanent"]?.try(&.as_bool) || false,
         made_at: asset["made_at"]?.try { |made| time(made) }, supersedes: asset["supersedes"]?.try(&.as_i64),
@@ -419,6 +425,26 @@ module DataDungeon
       error(context, 400, "POST /assets takes multipart/form-data, a file part and an asset part (#{ex.message})")
     rescue ex : TooLarge
       error(context, 413, ex.message)
+    end
+
+    # A listing's or search's role: `role=`, or `type=` as before 0.17
+    # (`none`: the assets with no role).
+    private def role_param(params : URI::Params) : String?
+      role, type = params["role"]?, params["type"]?
+      raise ArgumentError.new("give role or type, not both") if role && type && role != type
+      role || type
+    end
+
+    # A request body's role: `role`, or `type` as before 0.17; nil or null
+    # for none.
+    private def role_field(body : JSON::Any) : String?
+      role, type = body["role"]?, body["type"]?
+      if role && type && role != type
+        raise ArgumentError.new("give role or type, not both")
+      end
+      given = role || type
+      return nil if given.nil? || given.raw.nil?
+      given.as_s? || raise ArgumentError.new("a role is a name")
     end
 
     # A part's bytes, reading no more than one past `limit`.

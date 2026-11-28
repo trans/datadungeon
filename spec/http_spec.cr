@@ -355,7 +355,7 @@ describe DataDungeon::API do
         response.status_code.should eq 400
         json(response)["error"].as_s.should contain reason
       end
-      refused.call(upload(api, "w", {type: "portrait"}, "v"), "not a registered asset type")
+      refused.call(upload(api, "w", {type: "portrait"}, "v"), "not a registered role")
       refused.call(upload(api, "w", asset, "v", content_type: nil), "Content-Type is the asset's")
       refused.call(call(api, "POST", "/dd/assets", "w", asset), "takes multipart/form-data") # JSON, not a form
       upload(api, "r", asset, "v").status_code.should eq 403

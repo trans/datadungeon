@@ -71,7 +71,7 @@ module DataDungeon
       end
       # A type renamed, or joined to another (rename_type), leaves its files
       # under its old name. They're only derived, rebuilt from the tags.
-      registered = @db.connection.query_all("SELECT asset_type FROM asset_types", as: String).to_set
+      registered = @db.connection.query_all("SELECT role FROM roles", as: String).to_set
       Dir.children(@dir).each do |file|
         next unless file.ends_with?(".usearch") || file.ends_with?(".usearch.checkpoint")
         File.delete(File.join(@dir, file)) unless registered.includes?(file.split(".usearch").first)
@@ -83,11 +83,11 @@ module DataDungeon
     # scores go to the highest rating, then the newest. Traits in `require`
     # must equal their picks. `weights` give this query's emphasis; others come from the
     # registration, else 1.
-    def best_matches(asset_type : String, picks : Hash(String, String), *,
+    def best_matches(role : String, picks : Hash(String, String), *,
                      require required_traits : Array(String) = [] of String,
                      weights : Hash(String, Float64) = {} of String => Float64,
                      limit : Int32 = 10) : Array(BestMatch)
-      search(asset_type, picks, required_traits, weights, limit, nil)
+      search(role, picks, required_traits, weights, limit, nil)
     end
 
     # The assets closest to this one, by its own traits.
@@ -96,8 +96,9 @@ module DataDungeon
                 weights : Hash(String, Float64) = {} of String => Float64,
                 limit : Int32 = 10) : Array(BestMatch)
       rec = @db.find_asset_by_id(id) || raise ArgumentError.new("No asset #{id}")
+      role = rec.role || raise ArgumentError.new("Asset #{id} has no role, so nothing is matched with it")
       own = @db.load_tags(id).merge(@db.match_field_values([id])[id]? || {} of String => String)
-      search(rec.asset_type, own, required_traits, weights, limit, id)
+      search(role, own, required_traits, weights, limit, id)
     end
 
     # Saves every file and releases the lock.
@@ -110,19 +111,19 @@ module DataDungeon
       @lock.close unless @lock.closed?
     end
 
-    private def search(asset_type, picks, required_traits, weights, limit, exclude) : Array(BestMatch)
+    private def search(role, picks, required_traits, weights, limit, exclude) : Array(BestMatch)
       @mutex.synchronize do
-        ti = current(asset_type)
+        ti = current(role)
         type = ti.type
         fields = picks.select { |name, _| type.match_fields.includes?(name) }
           .to_h { |name, value| {name, field_pick(name, value)} }
-        picks = @db.normalize_tags(asset_type, picks).select { |trait, _| type.trait?(trait) }.merge(fields)
+        picks = @db.normalize_tags(role, picks).select { |trait, _| type.trait?(trait) }.merge(fields)
         if picks.empty?
-          raise ArgumentError.new("Pick at least one of #{asset_type}'s traits or match fields: " \
+          raise ArgumentError.new("Pick at least one of #{role}'s traits or match fields: " \
                                   "#{(type.pool_traits + type.match_fields).join(", ")}")
         end
         unless (unknown = required_traits - type.pool_traits).empty?
-          raise ArgumentError.new("#{unknown.join(", ")}: not traits of #{asset_type}")
+          raise ArgumentError.new("#{unknown.join(", ")}: not traits of #{role}")
         end
         unless (unpicked = required_traits - picks.keys).empty?
           raise ArgumentError.new("Required but not picked: #{unpicked.join(", ")}")
@@ -146,7 +147,7 @@ module DataDungeon
         # Too few found through the filter: the required group is small, so
         # score all of it (DD's tag filter finds it from its rarest value).
         if !required.empty? && ids.size < limit + 1
-          ids = @db.find_assets_by_tags(asset_type, required_traits.to_h { |trait| {trait, picks[trait]} }).map(&.id)
+          ids = @db.find_assets_by_tags(role, required_traits.to_h { |trait| {trait, picks[trait]} }).map(&.id)
         end
         ids.reject! { |id| id == exclude }
 
@@ -181,16 +182,16 @@ module DataDungeon
     end
 
     # The type's index, loaded or built, and caught up on changes.
-    private def current(asset_type : String) : TypeIndex
-      type = @db.registration(asset_type) || raise ArgumentError.new("#{asset_type} is not a registered asset type")
+    private def current(role : String) : TypeIndex
+      type = @db.registration(role) || raise ArgumentError.new("#{role} is not a registered role")
       sig = signature(type)
-      ti = @types[asset_type]?
+      ti = @types[role]?
       if ti.nil? || ti.signature != sig
         ti.try(&.index.close)
-        ti = @types[asset_type] = open_type(type, sig)
+        ti = @types[role] = open_type(type, sig)
       end
       ti.type = type # weights may have changed; they need nothing rebuilt
-      ti = @types[asset_type] = rebuild(type, sig) unless catch_up(ti)
+      ti = @types[role] = rebuild(type, sig) unless catch_up(ti)
       ti
     end
 
@@ -218,7 +219,7 @@ module DataDungeon
     private def rebuild(type : AssetType, sig : String) : TypeIndex
       blocks = layout(type)
       index = USearch::Index.new(dimensions: blocks.sum(&.dims), metric: :ip, quantization: :f16)
-      count = @db.connection.scalar("SELECT COUNT(*) FROM assets WHERE asset_type = ? AND retired_at IS NULL", type.name).as(Int64)
+      count = @db.connection.scalar("SELECT COUNT(*) FROM assets WHERE role = ? AND retired_at IS NULL", type.name).as(Int64)
       index.reserve(Math.max(count + 1024, 1024))
       ti = TypeIndex.new(type, blocks, sig, index, latest_change) # read first: later writes replay
       added = 0
@@ -243,7 +244,7 @@ module DataDungeon
       changed.each_slice(500) do |batch|
         types = {} of Int64 => String
         # A retired asset leaves the index, as a deleted one does.
-        @db.connection.query("SELECT id, asset_type FROM assets WHERE id IN (#{placeholders(batch)}) AND retired_at IS NULL",
+        @db.connection.query("SELECT id, role FROM assets WHERE id IN (#{placeholders(batch)}) AND retired_at IS NULL",
           args: batch.map(&.as(::DB::Any))) do |rs|
           rs.each { types[rs.read(Int64)] = rs.read(String) }
         end
@@ -273,13 +274,13 @@ module DataDungeon
       @db.connection.query_one?("SELECT seq FROM sqlite_sequence WHERE name = 'asset_changes'", as: Int64) || 0_i64
     end
 
-    private def each_asset(asset_type : String, &) : Nil
+    private def each_asset(role : String, &) : Nil
       last = 0_i64
       loop do
-        ids = @db.connection.query_all("SELECT id FROM assets WHERE asset_type = ? AND id > ? AND retired_at IS NULL ORDER BY id LIMIT 1000",
-          asset_type, last, as: Int64)
+        ids = @db.connection.query_all("SELECT id FROM assets WHERE role = ? AND id > ? AND retired_at IS NULL ORDER BY id LIMIT 1000",
+          role, last, as: Int64)
         break if ids.empty?
-        tags = values_of(@db.registration(asset_type).not_nil!, ids)
+        tags = values_of(@db.registration(role).not_nil!, ids)
         ids.each { |id| yield id, tags[id]? || {} of String => String }
         last = ids.last
       end
@@ -303,8 +304,8 @@ module DataDungeon
       File.rename(tmp, checkpoint)
     end
 
-    private def files(asset_type : String) : {String, String}
-      path = File.join(@dir, "#{asset_type}.usearch")
+    private def files(role : String) : {String, String}
+      path = File.join(@dir, "#{role}.usearch")
       {path, "#{path}.checkpoint"}
     end
 

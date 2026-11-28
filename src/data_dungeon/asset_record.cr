@@ -5,15 +5,18 @@ module DataDungeon
     include JSON::Serializable
 
     getter id : Int64
-    getter asset_type : String
+    # What the asset is for (`drop`, `speech`), or nil when it has no role
+    # (`null` in JSON).
+    @[JSON::Field(emit_null: true)]
+    getter role : String?
     getter media : String
     getter content_type : String
     getter file_path : String
-    # The asset's key in its type's own index, derived from its traits: its
-    # type and traits' values in the registered order,
+    # The asset's key in its role's own index, derived from its traits: its
+    # role and traits' values in the registered order,
     # `portrait.golden.pg.f.human`. Several assets can share a key; the id is
-    # what names one durably. Nil for an asset of an unregistered type,
-    # stored before 0.12 required registering.
+    # what names one durably. Nil for an asset with no role, and for one of
+    # an unregistered type, stored before 0.12 required registering.
     getter key : String?
     getter file_hash : String?
     getter created_at : String
@@ -42,9 +45,19 @@ module DataDungeon
       !@retired_at.nil?
     end
 
+    # The role by its name before 0.17, "" for an asset with none. In JSON
+    # too, beside `role`.
+    def asset_type : String
+      @role || ""
+    end
+
+    protected def on_to_json(json : JSON::Builder) : Nil
+      json.field "asset_type", asset_type
+    end
+
     def initialize(
       @id : Int64,
-      @asset_type : String,
+      @role : String?,
       @media : String,
       @content_type : String,
       @file_path : String,
@@ -181,12 +194,21 @@ module DataDungeon
     include JSON::Serializable
 
     getter id : Int64
-    getter asset_type : String
+    getter role : String
     getter consumer : String
     getter name : String
     getter traits : Array(String)
 
-    def initialize(@id : Int64, @asset_type : String, @consumer : String, @name : String, @traits : Array(String))
+    def initialize(@id : Int64, @role : String, @consumer : String, @name : String, @traits : Array(String))
+    end
+
+    # The role by its name before 0.17. In JSON too, beside `role`.
+    def asset_type : String
+      @role
+    end
+
+    protected def on_to_json(json : JSON::Builder) : Nil
+      json.field "asset_type", @role
     end
   end
 

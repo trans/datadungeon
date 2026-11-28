@@ -25,16 +25,16 @@ module DataDungeon
   # without requiring Memo.
   module Searcher
     abstract def search(query : String, limit : Int32 = 10, min_score : Float64? = nil,
-                        asset_type : String? = nil, media : String? = nil,
+                        role : String? = nil, media : String? = nil,
                         tags : Hash(String, String) = {} of String => String,
                         key : String? = nil, key_prefix : String? = nil,
-                        facet : String? = nil) : Array(SearchHit)
+                        facet : String? = nil, asset_type : String? = nil) : Array(SearchHit)
 
-    abstract def search_facets(queries : Hash(String, String), asset_type : String,
+    abstract def search_facets(queries : Hash(String, String), role : String? = nil,
                                limit : Int32 = 10, min_score : Float64? = nil, media : String? = nil,
                                tags : Hash(String, String) = {} of String => String,
                                key : String? = nil, key_prefix : String? = nil,
-                               depth : Int32 = 500) : Array(SearchHit)
+                               depth : Int32 = 500, asset_type : String? = nil) : Array(SearchHit)
 
     abstract def status : SearchStatus
   end

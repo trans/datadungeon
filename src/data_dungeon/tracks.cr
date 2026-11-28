@@ -67,10 +67,6 @@ module DataDungeon
       ) WITHOUT ROWID
     SQL
 
-    # False when a read-only open finds a store no 0.15.3 has opened
-    # read-write: it has no tracks yet, and reads find none.
-    @tracks_kept = true
-
     # Keep what a tool measured of a sound or a video over time, replacing
     # the track of that name: `words` and `mouth` are shared
     # (STANDARD_TRACKS), other names an app's own. `tool` names the tool, its
@@ -116,7 +112,6 @@ module DataDungeon
     end
 
     private def query_tracks(where : String, args : Array(::DB::Any)) : Array(Track)
-      return [] of Track unless @tracks_kept
       @db.query_all("SELECT name, tool, made_at, cues FROM asset_tracks WHERE #{where} ORDER BY name", args: args) do |rs|
         name, tool, made_at = rs.read(String), rs.read(String), rs.read(String)
         cues = Array({Int32, Int32, String}).from_json(rs.read(String)).map { |(start, finish, value)| TrackCue.new(start, finish, value) }

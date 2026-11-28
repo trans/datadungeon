@@ -176,21 +176,31 @@ and each needs only the open questions listed under it settled.
 
 **2. The role, optional** (the main stage; a schema change, so a minor
 release the apps take when they move their pin)
-- `assets.asset_type` is `NOT NULL`: the table is rebuilt on open, as the
-  wordings' was (every row compared, foreign keys checked after), and the
-  column becomes `role`, nullable. First check that no app reads the
-  column by name in SQL of its own. `DB::SCHEMA` goes to 2, so the open
-  copies the database first, and 0.16.8 on refuses the converted store.
+- **Built for 0.17** (not yet released). The column `asset_type` is
+  `role` in each table that has it (`assets`, `asset_tags`,
+  `asset_tag_counts`, `asset_indexes`) and the table `asset_types` is
+  `roles`, renamed in place: no row is copied. An asset with no role has
+  `''` there, not NULL (Thomas, 2026-11-27): the role is part of the tag
+  counts' key, and `''` needs no rebuild. Apps never see it: a record's
+  `role` is nil, `null` in JSON. Only Overlore reads the column in SQL of
+  its own (`before_standard?`); infocomics has an old copy of it.
+  `DB::SCHEMA` is 2, so the open copies the database first, and 0.16.8 on
+  refuses the converted store. Checked on copies of the five live stores
+  (2026-11-27): every row the same, and Owl's registrations gain 0.15.7's
+  empty `embed`.
 - `store` without a role: no registration, no key; found by id, hash,
   tags, links and search. A role still needs its registration and a
   listed name, as a type does today.
-- New names beside the old: `role:` on `store`, `register_role` with
-  `register_type` kept, `role` in JSON and `?role=` with `?type=` kept.
-  Nothing is forced on the apps.
+- New names beside the old: `role` on `store`, `register_role` and
+  `rename_role` with `register_type` and `rename_type` kept, `role` in JSON
+  beside `asset_type`, and `?role=` with `?type=` kept. Nothing is forced
+  on the apps. `DB::NO_ROLE` (`none`) asks for the assets with no role
+  (`list_assets`, `?role=none`).
 - Keys, listings, match files, `embed`, `/vocabulary` and the export
   design handle an asset with no role.
-- To settle first: whether an asset with no role is embedded for search
-  (`embed` is a role's today).
+- Settled: an asset with no role isn't embedded for search, for now
+  (Thomas, 2026-11-27). `embed` stays a role's; embedding them later needs
+  no conversion, only a catch-up.
 
 **3. Measured details beyond pictures** (one format at a time)
 - 3a, sound and video: probes fill `audio_meta` and `video_meta`'s
@@ -239,7 +249,6 @@ database of its own, from before DataDungeon's types.
   is Yarn, kept for now).
 - **`eyarn`'s spec:** drafted in `formats/eyarn.md` (2026-10-31), with its
   own open points.
-- **Search:** whether an asset with no role is embedded (stage 2).
 - **Measured details:** rows per field or a JSON column.
 - **Formats of our own:** where their specs live (DataDungeon's repo, or
   the app's), and the vendor name (`vnd.datadungeon.…` or the app's).

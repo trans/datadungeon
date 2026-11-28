@@ -246,7 +246,7 @@ describe DataDungeon::SemanticIndex do
       hit.score.should eq hit.facet_scores.values.min
     end
 
-    expect_raises(ArgumentError, /registered asset_type/) { index.search("x", facet: "hair") }
+    expect_raises(ArgumentError, /registered role/) { index.search("x", facet: "hair") }
     expect_raises(ArgumentError, /no facet/) { index.search("x", asset_type: "figure", facet: "body") }
 
     # Deleting an asset removes its embedding and every facet's.

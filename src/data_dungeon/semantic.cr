@@ -8,7 +8,7 @@ module DataDungeon
   # embedding of those parts: its description as written, then a statement
   # for each tag, by name ("Hair color is red."). A type can also declare
   # facets, each a group of tags embedded on its own as Memo source type
-  # `<asset_type>.<facet>`, so a search can rank one part of an asset
+  # `<role>.<facet>`, so a search can rank one part of an asset
   # without the rest diluting it. Types with neither aren't embedded.
   #
   # A store has one embedding model, the first one used: vectors from two
@@ -26,8 +26,8 @@ module DataDungeon
     alias Hit = SearchHit
 
     # The Memo source type holding one facet of a type's assets.
-    def self.facet_source(asset_type : String, facet : String) : String
-      "#{asset_type}.#{facet}"
+    def self.facet_source(role : String, facet : String) : String
+      "#{role}.#{facet}"
     end
 
     getter memo : Memo::Service
@@ -35,10 +35,10 @@ module DataDungeon
     # What a search is restricted to: asset type, media, exact tags, and a
     # registered type's key or key prefix (in its own index).
     private record Filter,
-      asset_type : String?, media : String?, tags : Hash(String, String),
+      role : String?, media : String?, tags : Hash(String, String),
       key : String?, key_prefix : String? do
       def any? : Bool
-        !!(asset_type || media || keyed?) || !tags.empty?
+        !!(role || media || keyed?) || !tags.empty?
       end
 
       def keyed? : Bool
@@ -126,7 +126,7 @@ module DataDungeon
       end
 
       texts = {} of String => String
-      type = @assets.registration(asset.asset_type)
+      type = asset.role.try { |role| @assets.registration(role) } # an asset with no role is not embedded
       if type && !(type.embed.empty? && type.facets.empty?)
         tags = @assets.load_tags(id)
         texts[SOURCE_TYPE] = SemanticIndex.text(type.embed, asset.description, tags) unless type.embed.empty?
@@ -224,26 +224,29 @@ module DataDungeon
     # the caller's decision (offering choices vs. reusing an asset outright).
     # `key` ranks only the assets with one key; `key_prefix` (ending in ".",
     # e.g. from DB#group_key_for) only those whose leading traits match.
-    # `facet` ranks one of a registered type's facets instead of the whole
-    # asset's embedding, and needs `asset_type`.
+    # `facet` ranks one of a registered role's facets instead of the whole
+    # asset's embedding, and needs `role`. `asset_type` is `role` by its
+    # name before 0.17.
     def search(
       query : String,
       limit : Int32 = 10,
       min_score : Float64? = nil,
-      asset_type : String? = nil,
+      role : String? = nil,
       media : String? = nil,
       tags : Hash(String, String) = {} of String => String,
       key : String? = nil,
       key_prefix : String? = nil,
       facet : String? = nil,
+      asset_type : String? = nil,
     ) : Array(Hit)
+      role ||= asset_type
       return [] of Hit if limit <= 0
       if (prefix = key_prefix) && !prefix.ends_with?(TraitKey::SEPARATOR)
         raise ArgumentError.new("a key prefix must end with #{TraitKey::SEPARATOR.inspect}")
       end
-      source = source_for(asset_type, facet)
-      tags = @assets.normalize_tags(asset_type, tags) if asset_type
-      filter = Filter.new(asset_type, media, tags, key, key_prefix)
+      source = source_for(role, facet)
+      tags = @assets.normalize_tags(role, tags)
+      filter = Filter.new(role, media, tags, key, key_prefix)
       floor = min_score || -1.0 # cosine similarity is never below -1
 
       # Most filters (including a popular art style) match many assets. Start
@@ -290,7 +293,7 @@ module DataDungeon
     # scope (`key`, `key_prefix`, tags) small enough to be ranked whole.
     def search_facets(
       queries : Hash(String, String),
-      asset_type : String,
+      role : String? = nil,
       limit : Int32 = 10,
       min_score : Float64? = nil,
       media : String? = nil,
@@ -298,10 +301,12 @@ module DataDungeon
       key : String? = nil,
       key_prefix : String? = nil,
       depth : Int32 = 500,
+      asset_type : String? = nil,
     ) : Array(Hit)
+      role ||= asset_type || raise ArgumentError.new("search_facets needs a role")
       raise ArgumentError.new("search_facets needs at least one facet query") if queries.empty?
       by_facet = queries.map do |facet, query|
-        hits = search(query, limit: depth, asset_type: asset_type, media: media, tags: tags,
+        hits = search(query, limit: depth, role: role, media: media, tags: tags,
           key: key, key_prefix: key_prefix, facet: facet)
         {facet, hits.to_h { |hit| {hit.asset.id, hit} }}
       end
@@ -314,10 +319,10 @@ module DataDungeon
       combined.sort_by { |hit| {-hit.score, hit.asset.id} }.first(limit)
     end
 
-    private def source_for(asset_type : String?, facet : String?) : String
+    private def source_for(role : String?, facet : String?) : String
       return SOURCE_TYPE unless facet
-      type = asset_type.try { |name| @assets.registration(name) }
-      raise ArgumentError.new("a facet search needs a registered asset_type") unless type
+      type = role.try { |name| @assets.registration(name) }
+      raise ArgumentError.new("a facet search needs a registered role") unless type
       raise ArgumentError.new("#{type.name} has no facet #{facet}") unless type.facets.has_key?(facet)
       SemanticIndex.facet_source(type.name, facet)
     end
@@ -366,7 +371,7 @@ module DataDungeon
     end
 
     # The Memo source types this index holds for an asset: its own embedding
-    # and its facets' (`<asset_type>.<facet>`).
+    # and its facets' (`<role>.<facet>`).
     private def sources_of(id : Int64) : Array(String)
       @assets.connection.query_all(
         "SELECT source_type FROM memo_sources WHERE external_int = ? AND (source_type = ? OR source_type LIKE '%.%')",
@@ -447,10 +452,10 @@ module DataDungeon
         clauses << clause
         args.concat(key_args)
       end
-      if asset_type = filter.asset_type
+      if role = filter.role
         # With a key, `+` keeps SQLite on the key index rather than the type's.
-        clauses << (filter.keyed? ? "+a.asset_type = ?" : "a.asset_type = ?")
-        args << asset_type
+        clauses << (filter.keyed? ? "+a.role = ?" : "a.role = ?")
+        args << role
       end
       if media = filter.media
         clauses << "a.media = ?"

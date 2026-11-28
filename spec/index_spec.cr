@@ -171,7 +171,7 @@ describe "Indexes per consumer" do
       expect_raises(ArgumentError, /mood are not traits of speech/) { db.register_index("speech", "lines", traits: %w[bit mood]) }
       expect_raises(ArgumentError, /listed twice/) { db.register_index("speech", "lines", traits: %w[bit bit]) }
       expect_raises(ArgumentError, /lowercase words/) { db.register_index("speech", "Lines", traits: %w[bit]) }
-      expect_raises(ArgumentError, /not a registered asset type/) { db.register_index("texture", "lines", traits: %w[bit]) }
+      expect_raises(ArgumentError, /not a registered role/) { db.register_index("texture", "lines", traits: %w[bit]) }
       expect_raises(ArgumentError, /consumer "Cattacula"/) { open_db(dir, consumer: "Cattacula") }
     ensure
       db.try(&.close)

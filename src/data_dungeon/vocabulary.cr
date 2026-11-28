@@ -98,6 +98,9 @@ module DataDungeon
       StandardType.new("font", "Font", %w[font], "a typeface"),
     ]
 
+    # STANDARD_TYPES by the name they have since 0.17: each is a role.
+    STANDARD_ROLES = STANDARD_TYPES
+
     # Whether a type's name is one of DataDungeon's (STANDARD_TYPES).
     def self.standard_type?(name : String) : Bool
       STANDARD_TYPES.any? { |type| type.name == name }

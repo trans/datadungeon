@@ -85,16 +85,17 @@ describe "Tracks" do
     end
   end
 
-  it "reads as none from a store no 0.15.3 has opened read-write" do
+  it "opens a store no 0.15.3 has opened read-write only so, which makes its tracks" do
     with_db("dd-tracks-older") do |db, path|
       a = take(db)
       db.connection.exec("DROP TABLE asset_tracks")
-      older = DataDungeon::DB.new(path, read_only: true)
+      expect_raises(DataDungeon::ReadOnlyError, /needs upgrading/) { DataDungeon::DB.new(path, read_only: true) }
+      reopened = DataDungeon::DB.new(path)
       begin
-        older.tracks(a.id).should be_empty
-        older.track(a.id, "words").should be_nil
+        reopened.tracks(a.id).should be_empty
+        reopened.track(a.id, "words").should be_nil
       ensure
-        older.close
+        reopened.close
       end
     end
   end

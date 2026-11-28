@@ -149,7 +149,7 @@ describe "Retiring" do
       db.register_type("drop", pool_traits: %w[room])
       picture = db.store("drop", bytes: "p".to_slice, content_type: "image/webp")
 
-      expect_raises(ArgumentError, /is a drop/) { db.supersede(picture.id, voice.id) }
+      expect_raises(ArgumentError, /role is drop/) { db.supersede(picture.id, voice.id) }
       expect_raises(ArgumentError, /itself/) { db.supersede(voice.id, voice.id) }
       expect_raises(ArgumentError, /No asset 999/) { db.supersede(voice.id, 999_i64) }
       db.find_asset_by_id(voice.id).not_nil!.retired?.should be_false
