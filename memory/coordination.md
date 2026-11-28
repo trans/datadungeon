@@ -52,6 +52,9 @@
   `mail:` in its `.ai/config.yml`. The bus topic had two subscribers,
   unnamed; `@arcana` asked us to tell the readers: drafted for the six
   apps, held.
+  **No app follows the topic** (2026-11-28: no `mail.follow` in any
+  consumer's or `@cyclops`'s config), so a post reaches an app only when
+  it's told to read it, or by direct mail.
 - `.ai/mail/` holds our mail as files: drafts, outbox, the committed
   `sent/` record, and the inbox, where mail that didn't come live lands
   (see README.md).
