@@ -224,7 +224,7 @@ scope he called "about right" (2026-10-19). Built:
   signed URLs and the upload; the Worker's `_index/` lines; old type names in
   four design notes. 204 specs (10 new). The five live stores hold only
   types the old map knew (json mp3 png webp txt), so no extension changes.
-  **Stage 2 built for 0.17, not committed (2026-11-27):** a role is
+  **Stage 2 built for 0.17, committed in `57d4835` (2026-11-28), not released:** a role is
   optional. Thomas chose `''` for no role over NULL (no rebuild: the role
   is in `asset_tag_counts`' key), and no embedding for role-less assets,
   for now. `asset_type` is `role` in four tables and `asset_types` is
