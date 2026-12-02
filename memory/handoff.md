@@ -1,6 +1,6 @@
 # DataDungeon handoff
 
-*Updated 2026-11-28*
+*Updated 2026-12-02*
 
 **0.16.3, released (v0.16.3 at `3f7d9bf`, Thomas's "tag", 2026-10-21; notice post 10):** a security-focused Codex
 review of all of v0.16.2 (Thomas: "no holes that some one could exploit";
@@ -243,8 +243,9 @@ scope he called "about right" (2026-10-19). Built:
   opened by 0.15.6). The @overlore request went before the tag
   (`44d9f05f`, 2026-11-28): replace `AssetTypes.before_standard?`'s SQL,
   take 0.16.8 first, the game before its read-only dd-serve. Release
-  checks in release.md. The notice (`drafts/…#datadungeon--v0.17.0.md`)
-  is held for Thomas.
+  checks in release.md. Notice: post 16 (2026-12-02), and a note to each
+  app's agent (release.md); Thomas brings them up to read it, so replies
+  come later.
   Open: the role list, how measured details are kept, FBX, our formats' names.
 - **Export** (`@overlore` for Thomas, `67807ebe`, 2026-10-27; DESIGN-export.md,
   committed `da1d254`): the store as files, one per type, by id, nightly into git;
